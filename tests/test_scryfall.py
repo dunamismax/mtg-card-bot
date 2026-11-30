@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+from typing import Any
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ from mtg_card_bot import errors
 from mtg_card_bot.scryfall import Card, ScryfallClient, is_ambiguous_error
 
 
-async def _make_mock_client(handler):
+async def _make_mock_client(handler: Any) -> ScryfallClient:
     """Create a ScryfallClient with a mock transport and zero retry backoff."""
     client = ScryfallClient()
     client.RETRY_BACKOFF = 0.0  # Eliminate sleep in tests
@@ -651,3 +652,133 @@ async def test_tokens_are_not_shared_between_caches() -> None:
         await client.close()
 
     assert paths == ["/cards/named", "/cards/collection"]
+
+
+async def test_search_builds_the_endpoint_and_parses_results() -> None:
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "total_cards": 2,
+                "has_more": False,
+                "warnings": ["Invalid expression “x:y” was ignored."],
+                "data": [_card_json("Goblin Guide"), _card_json("Goblin King")],
+            },
+        )
+
+    client = await _make_mock_client(handler)
+    try:
+        result = await client.search_cards(
+            "t:goblin", order="usd", direction="desc", page=2, unique="prints"
+        )
+        with pytest.raises(errors.MTGError) as exc_info:
+            await client.search_cards("")
+    finally:
+        await client.close()
+
+    assert urls == [
+        "https://api.scryfall.com/cards/search?q=t%3Agoblin&order=usd&dir=desc"
+        "&unique=prints&page=2"
+    ]
+    assert result.total_cards == 2
+    assert [card.name for card in result.data] == ["Goblin Guide", "Goblin King"]
+    assert result.warnings == ["Invalid expression “x:y” was ignored."]
+    assert exc_info.value.error_type is errors.ErrorType.VALIDATION
+
+
+async def test_search_card_first_orders_or_varies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "nothing" in str(request.url):
+            return httpx.Response(200, json={"total_cards": 0, "data": []})
+        return httpx.Response(
+            200,
+            json={
+                "total_cards": 2,
+                "data": [_card_json("First"), _card_json("Second")],
+            },
+        )
+
+    picks: list[list[str]] = []
+
+    def choice(cards: list[Card]) -> Card:
+        picks.append([card.name for card in cards])
+        return cards[-1]
+
+    monkeypatch.setattr("mtg_card_bot.scryfall.random.choice", choice)
+    client = await _make_mock_client(handler)
+    try:
+        ordered = await client.search_card_first("t:goblin", order="usd")
+        unordered = await client.search_card_first("t:elf")
+        with pytest.raises(errors.MTGError) as exc_info:
+            await client.search_card_first("nothing")
+    finally:
+        await client.close()
+
+    assert ordered.name == "First"
+    assert unordered.name == "Second"
+    assert picks == [["First", "Second"]]
+    assert exc_info.value.error_type is errors.ErrorType.NOT_FOUND
+
+
+async def test_rulings_lookup() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"data": [{"comment": "Yes."}]})
+
+    client = await _make_mock_client(handler)
+    try:
+        rulings = await client.get_card_rulings("abc-123")
+        with pytest.raises(errors.MTGError):
+            await client.get_card_rulings("")
+    finally:
+        await client.close()
+
+    assert paths == ["/cards/abc-123/rulings"]
+    assert rulings == [{"comment": "Yes."}]
+
+
+def test_ttl_cache_expires_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mtg_card_bot.scryfall import _TTLCache  # pyright: ignore[reportPrivateUsage]
+
+    now = [100.0]
+    monkeypatch.setattr("mtg_card_bot.scryfall.time.monotonic", lambda: now[0])
+    cache = _TTLCache(max_entries=10, ttl=5)
+    cache.set("a", 1)
+
+    now[0] = 104.0
+    assert cache.get("a") == 1
+    now[0] = 106.0
+    assert cache.get("a") is None
+    assert len(cache) == 0
+
+
+def test_ttl_cache_evicts_least_recently_used() -> None:
+    from mtg_card_bot.scryfall import _TTLCache  # pyright: ignore[reportPrivateUsage]
+
+    cache = _TTLCache(max_entries=2, ttl=60)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    assert cache.get("a") == 1  # "b" is now the oldest
+    cache.set("c", 3)
+
+    assert cache.get("b") is None
+    assert cache.get("a") == 1
+    assert cache.get("c") == 3
+    cache.clear()
+    assert len(cache) == 0
+
+
+def test_disabled_cache_stores_nothing() -> None:
+    from mtg_card_bot.scryfall import _TTLCache  # pyright: ignore[reportPrivateUsage]
+
+    cache = _TTLCache(max_entries=10, ttl=0)
+    cache.set("a", 1)
+    assert cache.get("a") is None

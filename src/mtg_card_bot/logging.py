@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 FIELDS_ATTR = "mtg_fields"
 _ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
@@ -45,7 +45,9 @@ def escape(value: object) -> str:
 def record_fields(record: logging.LogRecord) -> dict[str, Any]:
     """The structured context attached to a record by :class:`Logger`."""
     fields = getattr(record, FIELDS_ATTR, None)
-    return dict(fields) if isinstance(fields, dict) else {}
+    if not isinstance(fields, dict):
+        return {}
+    return {str(key): value for key, value in cast(dict[Any, Any], fields).items()}
 
 
 class Logger:

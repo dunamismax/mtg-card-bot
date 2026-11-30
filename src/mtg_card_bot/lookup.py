@@ -43,7 +43,7 @@ class Resolution:
     card: Card | None = None
     note: str | None = None
     error: Exception | None = None
-    suggestions: list[str] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list[str])
 
     @property
     def ok(self) -> bool:

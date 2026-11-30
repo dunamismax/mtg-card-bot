@@ -37,6 +37,7 @@ src/mtg_card_bot/
   query.py
   scryfall.py
 tests/
+  conftest.py
   test_bot.py
   test_config.py
   test_embeds.py
@@ -52,7 +53,10 @@ tests/
 ## Notes
 
 - Keep runtime behavior stable unless the change explicitly calls for new bot behavior.
-- Prefer focused tests with mocks over live Discord or Scryfall calls.
+- Prefer focused tests with mocks over live Discord or Scryfall calls. Build
+  cards with `make_card()` from `tests/conftest.py`.
+- Pyright runs in strict mode. Tests that check internal helpers opt out of
+  `reportPrivateUsage` with a file-level comment; avoid other ignores.
 - Respect Scryfall's rate limits (https://scryfall.com/docs/api/rate-limits):
   route every API call through `ScryfallClient` so requests stay spaced.
 - Keep packaging and tooling configuration in `pyproject.toml`.

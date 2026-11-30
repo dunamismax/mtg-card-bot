@@ -1,3 +1,6 @@
+# These tests check internal helpers directly.
+# pyright: reportPrivateUsage=false
+import asyncio
 import datetime
 import io
 from collections.abc import AsyncIterator
@@ -8,6 +11,7 @@ import discord
 import pytest
 import pytest_asyncio
 
+from conftest import make_card
 from mtg_card_bot import embeds as embed_builders
 from mtg_card_bot.bot import MTGCardBot, Reply, fit_reply
 from mtg_card_bot.config import MTGConfig
@@ -61,32 +65,6 @@ class FakeMessage:
         self.reactions.append(emoji)
 
 
-def make_card(**overrides: Any) -> Card:
-    data: dict[str, Any] = {
-        "object": "card",
-        "id": "lightning-bolt-id",
-        "oracle_id": "bolt-oracle",
-        "name": "Lightning Bolt",
-        "scryfall_uri": "https://scryfall.com/card/lea/161/lightning-bolt",
-        "image_uris": {
-            "png": "https://img.example/lightning-bolt.png",
-            "normal": "https://img.example/lightning-bolt.jpg",
-        },
-        "mana_cost": "{R}",
-        "type_line": "Instant",
-        "oracle_text": "Lightning Bolt deals 3 damage to any target.",
-        "set_name": "Limited Edition Alpha",
-        "set": "lea",
-        "collector_number": "161",
-        "rarity": "common",
-        "artist": "Christopher Rush",
-        "prices": {"usd": "1.25", "usd_foil": "3.40"},
-        "legalities": {"modern": "legal", "commander": "legal", "standard": "banned"},
-    }
-    data.update(overrides)
-    return Card(data)
-
-
 @pytest_asyncio.fixture
 async def bot(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[MTGCardBot]:
     monkeypatch.setenv("MTG_DISCORD_TOKEN", "test-token")
@@ -109,7 +87,7 @@ def stub_resolver(
 
     async def resolve_many(requests: list[CardRequest]) -> list[Resolution]:
         batches.append(list(requests))
-        results = []
+        results: list[Resolution] = []
         for request in requests:
             key = request.query.casefold()
             if key in cards:
@@ -668,3 +646,409 @@ async def test_modal_double_faced_card_shows_its_mana_cost(
 
     embed = message.channel.sent_messages[0]["embeds"][0]
     assert "**Mana Cost:** {4}{U}{U}{U}" in (embed.description or "")
+
+
+# -- slash commands -----------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.deferred: list[dict[str, Any]] = []
+
+    async def send_message(self, content: str | None = None, **kwargs: Any) -> None:
+        self.messages.append({"content": content, **kwargs})
+
+    async def defer(self, **kwargs: Any) -> None:
+        self.deferred.append(kwargs)
+
+
+class FakeFollowup:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.error = error
+
+    async def send(self, **kwargs: Any) -> None:
+        if self.error is not None:
+            raise self.error
+        self.sent.append(kwargs)
+
+
+class FakeInteraction:
+    def __init__(self, user_id: int = 1, followup_error: Exception | None = None):
+        self.user = FakeAuthor(user_id)
+        self.response = FakeResponse()
+        self.followup = FakeFollowup(followup_error)
+
+
+def slash(bot: MTGCardBot, name: str) -> Any:
+    command = bot.tree.get_command(name)
+    assert isinstance(command, discord.app_commands.Command)
+    return command
+
+
+def record_requests(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch, card: Card | None = None
+) -> list[CardRequest]:
+    seen: list[CardRequest] = []
+
+    async def build_reply(
+        requests: list[CardRequest], *, truncated: bool = False
+    ) -> Reply:
+        seen.extend(requests)
+        return Reply([embed_builders.card_embed(card or make_card())])
+
+    monkeypatch.setattr(bot, "build_reply", build_reply)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [
+        ("card", LookupMode.CARD),
+        ("price", LookupMode.PRICES),
+        ("rules", LookupMode.RULINGS),
+        ("legality", LookupMode.LEGALITY),
+        ("art", LookupMode.ART),
+    ],
+)
+async def test_lookup_slash_commands_defer_then_follow_up(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch, name: str, mode: LookupMode
+) -> None:
+    seen = record_requests(bot, monkeypatch)
+    interaction = FakeInteraction()
+
+    await slash(bot, name).callback(interaction, "  Lightning Bolt ", " LEA ")
+
+    assert seen == [CardRequest("Lightning Bolt", mode, "lea")]
+    assert interaction.response.deferred == [{"thinking": True}]
+    assert interaction.followup.sent[0]["embeds"][0].title == "Lightning Bolt"
+
+
+async def test_slash_command_rejects_an_empty_card_name(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = record_requests(bot, monkeypatch)
+    interaction = FakeInteraction()
+
+    await slash(bot, "card").callback(interaction, "   ", None)
+
+    assert seen == []
+    assert interaction.response.messages == [
+        {"content": "Please provide a card name.", "ephemeral": True}
+    ]
+
+
+async def test_slash_commands_share_the_user_rate_limit(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_requests(bot, monkeypatch)
+    bot.config.command_burst = 1
+    first, second = FakeInteraction(), FakeInteraction()
+
+    await slash(bot, "card").callback(first, "bolt", None)
+    await slash(bot, "card").callback(second, "bolt", None)
+
+    assert first.followup.sent
+    assert second.response.deferred == []
+    assert second.response.messages[0]["ephemeral"] is True
+    assert "very quickly" in second.response.messages[0]["content"]
+
+
+async def test_slash_command_recovers_from_unexpected_errors(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bot, "build_reply", AsyncMock(side_effect=KeyError("boom")))
+    interaction = FakeInteraction()
+
+    await slash(bot, "card").callback(interaction, "bolt", None)
+
+    embed = interaction.followup.sent[0]["embeds"][0]
+    assert embed.description == "Sorry, something went wrong."
+
+
+async def test_slash_command_survives_a_failed_followup(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_requests(bot, monkeypatch)
+    response = cast(Any, type("Response", (), {"status": 500, "reason": "boom"})())
+    interaction = FakeInteraction(
+        followup_error=discord.HTTPException(response, "boom")
+    )
+
+    await slash(bot, "card").callback(interaction, "bolt", None)
+
+    assert interaction.response.deferred == [{"thinking": True}]
+
+
+async def test_random_slash_command(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = record_requests(bot, monkeypatch)
+
+    await slash(bot, "random").callback(FakeInteraction(), " t:dragon ")
+    await slash(bot, "random").callback(FakeInteraction(user_id=2), None)
+
+    assert seen == [
+        CardRequest("t:dragon", random=True),
+        CardRequest("", random=True),
+    ]
+
+
+async def test_help_slash_command_is_ephemeral(bot: MTGCardBot) -> None:
+    interaction = FakeInteraction()
+
+    await slash(bot, "help").callback(interaction)
+
+    message = interaction.response.messages[0]
+    assert message["ephemeral"] is True
+    assert message["embed"].title == "MTG Card Bot"
+
+
+# -- autocomplete -------------------------------------------------------------
+
+
+def autocomplete(bot: MTGCardBot) -> Any:
+    return slash(bot, "card")._params["card"].autocomplete
+
+
+async def test_autocomplete_clamps_choices_to_discord_limits(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["A" * 120] + [f"Card {i}" for i in range(40)]
+    monkeypatch.setattr(
+        bot.scryfall_client, "autocomplete", AsyncMock(return_value=names)
+    )
+
+    choices = await autocomplete(bot)(FakeInteraction(), "car")
+
+    assert len(choices) == 25
+    assert choices[0].name == "A" * 100
+    assert choices[0].value == "A" * 100
+    assert choices[1].name == "Card 0"
+
+
+async def test_autocomplete_gives_up_quietly(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mtg_card_bot.bot as bot_module
+
+    async def slow(partial: str) -> list[str]:
+        await asyncio.sleep(1)
+        return ["Too Late"]
+
+    monkeypatch.setattr(bot_module, "AUTOCOMPLETE_TIMEOUT", 0.01)
+    monkeypatch.setattr(bot.scryfall_client, "autocomplete", slow)
+    assert await autocomplete(bot)(FakeInteraction(), "too") == []
+
+    monkeypatch.setattr(
+        bot.scryfall_client,
+        "autocomplete",
+        AsyncMock(side_effect=create_error(ErrorType.RATE_LIMIT, "429")),
+    )
+    assert await autocomplete(bot)(FakeInteraction(), "too") == []
+
+
+# -- other lookup modes -------------------------------------------------------
+
+
+async def test_image_mode_shows_only_the_card_image(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
+
+    message = await send(bot, "[[!bolt]]")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert embed.image.url == "https://img.example/lightning-bolt.png"
+    assert embed.fields == []
+
+
+async def test_image_mode_composes_double_faced_cards(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dfc = make_card(
+        image_uris={},
+        card_faces=[
+            {"name": "Front", "image_uris": {"normal": "front.jpg"}},
+            {"name": "Back", "image_uris": {"normal": "back.jpg"}},
+        ],
+    )
+    stub_resolver(bot, monkeypatch, {"delver": dfc})
+    monkeypatch.setattr(
+        "mtg_card_bot.bot.compose_card_faces",
+        AsyncMock(return_value=io.BytesIO(b"jpeg")),
+    )
+
+    message = await send(bot, "!image delver")
+
+    sent = message.channel.sent_messages[0]
+    assert sent["files"][0].filename == "card-2.jpg"
+    assert sent["embeds"][0].image.url == "attachment://card-2.jpg"
+
+
+async def test_art_mode_shows_the_art_crop(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card = make_card(image_uris={"art_crop": "https://img.example/art.jpg"})
+    stub_resolver(bot, monkeypatch, {"bolt": card})
+
+    message = await send(bot, "!art bolt")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert embed.image.url == "https://img.example/art.jpg"
+    assert (embed.footer.text or "").startswith("Art by Christopher Rush")
+
+
+async def test_failed_detail_lookup_becomes_an_error_embed(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
+    monkeypatch.setattr(
+        bot.scryfall_client,
+        "get_card_rulings",
+        AsyncMock(side_effect=create_error(ErrorType.NETWORK, "down")),
+    )
+
+    message = await send(bot, "[[?bolt]]")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert embed.title == "Error"
+    assert "Could not reach Scryfall" in (embed.description or "")
+
+
+async def test_too_many_cards_adds_a_truncation_notice(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(
+        bot, monkeypatch, {f"card {i}": make_card(name=f"Card {i}") for i in range(12)}
+    )
+    monkeypatch.setattr(
+        "mtg_card_bot.bot.compose_card_grid",
+        AsyncMock(return_value=io.BytesIO(b"jpeg")),
+    )
+
+    message = await send(bot, "!" + "; ".join(f"card {i}" for i in range(12)))
+
+    embeds = message.channel.sent_messages[0]["embeds"]
+    assert len(embeds) == 2
+    assert embeds[-1].description == "Only the first 10 cards were looked up."
+
+
+async def test_usage_error_is_reported(bot: MTGCardBot) -> None:
+    message = await send(bot, "!price")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert (
+        embed.description == "Please provide a card name, e.g. `!price lightning bolt`."
+    )
+
+
+async def test_failed_send_is_logged_not_raised(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
+    response = cast(Any, type("Response", (), {"status": 403, "reason": "no"})())
+
+    class ForbiddenChannel(FakeChannel):
+        async def send(self, **kwargs: Any) -> None:
+            raise discord.Forbidden(response, "Missing Permissions")
+
+    message = await send(bot, "!bolt", channel=ForbiddenChannel())
+
+    assert message.channel.sent_messages == []
+
+
+# -- lifecycle ----------------------------------------------------------------
+
+
+async def test_setup_hook_syncs_commands_and_starts_cleanup(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = AsyncMock(return_value=["card", "price"])
+    monkeypatch.setattr(bot.tree, "sync", sync)
+
+    await bot.setup_hook()
+
+    sync.assert_awaited_once_with()
+    assert bot._cleanup_task is not None and not bot._cleanup_task.done()
+    await bot.close()
+    assert bot._cleanup_task.done()
+
+
+async def test_setup_hook_survives_sync_failure_and_can_skip_sync(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = AsyncMock(side_effect=RuntimeError("discord down"))
+    monkeypatch.setattr(bot.tree, "sync", sync)
+
+    await bot.setup_hook()
+    bot.config.sync_commands = False
+    await bot.setup_hook()
+
+    assert sync.await_count == 1
+
+
+async def test_gateway_events_only_log(
+    bot: MTGCardBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging as std_logging
+
+    with caplog.at_level(std_logging.INFO):
+        await bot.on_ready()
+        await bot.on_disconnect()
+        await bot.on_resumed()
+        try:
+            raise ValueError("handler blew up")
+        except ValueError:
+            await bot.on_error("on_message")
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Bot is ready" in messages
+    assert any("not in any guilds" in message for message in messages)
+    assert "Bot disconnected from Discord gateway" in messages
+    assert "Bot resumed Discord gateway session" in messages
+    error = next(r for r in caplog.records if r.levelname == "ERROR")
+    assert error.exc_info is not None
+
+
+async def test_cleanup_task_prunes_until_cancelled(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mtg_card_bot.bot as bot_module
+
+    calls: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(seconds: float) -> None:
+        await real_sleep(0)
+
+    def prune(now: float) -> None:
+        calls.append(now)
+        if len(calls) == 1:
+            raise RuntimeError("transient")
+
+    monkeypatch.setattr(bot_module.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(bot, "_prune_state", prune)
+    task = asyncio.create_task(bot._cleanup_duplicates_periodically())
+    while len(calls) < 3:
+        await real_sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert len(calls) >= 3
+
+
+async def test_responders_skip_empty_replies_and_attach_files() -> None:
+    from mtg_card_bot.bot import InteractionResponder, MessageResponder
+
+    message = FakeMessage("[[bolt]]")
+    await MessageResponder(cast(Any, message)).send(Reply())
+    assert message.channel.sent_messages == []
+
+    interaction = FakeInteraction()
+    file = discord.File(io.BytesIO(b"x"), filename="cards.jpg")
+    await InteractionResponder(cast(Any, interaction)).send(
+        Reply([discord.Embed(title="x")], [file])
+    )
+    assert interaction.followup.sent[0]["files"] == [file]

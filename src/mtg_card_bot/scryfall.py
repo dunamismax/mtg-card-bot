@@ -191,9 +191,9 @@ class Card:
     def get_rules_text(self) -> str:
         """Type line, Oracle text, and stats for every face, as Markdown."""
         faces: list[Card | CardFace] = list(self.card_faces) or [self]
-        blocks = []
+        blocks: list[str] = []
         for face in faces:
-            lines = []
+            lines: list[str] = []
             header = " ".join(part for part in (face.name, face.mana_cost) if part)
             if len(faces) > 1 and header:
                 lines.append(f"**{header}**")
@@ -225,7 +225,7 @@ class Card:
 
     def get_price_summary(self) -> str:
         """Every known price for this printing, compactly."""
-        parts = []
+        parts: list[str] = []
         for key, template in (
             ("usd", "${:.2f}"),
             ("usd_foil", "${:.2f} foil"),

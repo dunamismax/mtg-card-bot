@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import discord
 from discord import app_commands
@@ -59,7 +59,7 @@ class MessagePlan:
     """What a message asks the bot to do."""
 
     help: bool = False
-    requests: list[CardRequest] = field(default_factory=list)
+    requests: list[CardRequest] = field(default_factory=list[CardRequest])
     truncated: bool = False
     usage_error: str | None = None
 
@@ -68,8 +68,8 @@ class MessagePlan:
 class Reply:
     """Embeds and attachments to send back."""
 
-    embeds: list[discord.Embed] = field(default_factory=list)
-    files: list[discord.File] = field(default_factory=list)
+    embeds: list[discord.Embed] = field(default_factory=list[discord.Embed])
+    files: list[discord.File] = field(default_factory=list[discord.File])
 
 
 class Responder(Protocol):
@@ -327,7 +327,9 @@ class MTGCardBot(discord.Client):
         if plan is None or plan.help or plan.usage_error:
             return
         previous = self._plan_message(before.content)
-        already = {request.key for request in previous.requests} if previous else set()
+        already: set[tuple[object, ...]] = (
+            {request.key for request in previous.requests} if previous else set()
+        )
         fresh = [request for request in plan.requests if request.key not in already]
         if not fresh:
             return
@@ -403,7 +405,7 @@ class MTGCardBot(discord.Client):
                     interaction, CardRequest(card.strip(), mode, set_value or None)
                 )
 
-            return command
+            return cast("app_commands.Command[Any, ..., None]", command)
 
         for command in (
             lookup_command("card", "Look up a Magic card", LookupMode.CARD),
@@ -682,7 +684,7 @@ def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply
 
 
 @asynccontextmanager
-async def _typing(channel: Any) -> AsyncIterator[None]:
+async def _typing(channel: Any) -> AsyncGenerator[None]:
     """Show "Bot is typing…" while working, ignoring missing permissions."""
     typing: Callable[[], Any] | None = getattr(channel, "typing", None)
     context = None

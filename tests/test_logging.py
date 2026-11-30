@@ -1,3 +1,5 @@
+# These tests check internal helpers directly.
+# pyright: reportPrivateUsage=false
 import io
 import json
 import logging as std_logging

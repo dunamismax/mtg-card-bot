@@ -421,3 +421,62 @@ async def test_boolean_queries_reach_scryfall_in_order() -> None:
     )
 
     assert resolution.card is goblin
+
+
+async def test_resolution_timeouts_and_invalid_cards_are_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import mtg_card_bot.lookup as lookup_module
+
+    class SlowClient(FakeClient):
+        async def get_card_by_name(
+            self, name: str, set_code: str | None = None
+        ) -> Card:
+            await asyncio.sleep(1)
+            return card(name)
+
+    monkeypatch.setattr(lookup_module, "RESOLVE_TIMEOUT", 0.01)
+    slow = await resolver_for(SlowClient()).resolve(CardRequest("opt"))
+    invalid = await resolver_for(
+        FakeClient(fuzzy={"opt": Card({"object": "error"})})
+    ).resolve(CardRequest("opt"))
+
+    assert isinstance(slow.error, TimeoutError)
+    assert not invalid.ok and invalid.not_found
+
+
+async def test_failed_batch_falls_back_to_single_lookups() -> None:
+    class BrokenBatch(FakeClient):
+        async def get_cards_by_names(self, names: list[str]) -> dict[str, Card]:
+            raise create_error(ErrorType.API, "collection down")
+
+    client = BrokenBatch(fuzzy={"opt": card("Opt"), "shock": card("Shock")})
+
+    results = await resolver_for(client).resolve_many(
+        [CardRequest("opt"), CardRequest("shock")]
+    )
+
+    assert [r.card.name if r.card else None for r in results] == ["Opt", "Shock"]
+
+
+async def test_lookup_errors_other_than_not_found_propagate() -> None:
+    client = FakeClient(fuzzy={"opt": create_error(ErrorType.RATE_LIMIT, "429")})
+
+    resolution = await resolver_for(client).resolve(CardRequest("opt"))
+
+    assert isinstance(resolution.error, MTGError)
+    assert resolution.error.error_type is ErrorType.RATE_LIMIT
+
+
+async def test_suggestions_and_cheapest_printing_degrade_gracefully() -> None:
+    class BrokenAutocomplete(FakeClient):
+        async def autocomplete(self, partial: str) -> list[str]:
+            raise create_error(ErrorType.NETWORK, "down")
+
+    assert await resolver_for(BrokenAutocomplete()).suggest("opt") == []
+    assert (
+        await resolver_for(FakeClient()).cheapest_printing(card("Opt", oracle_id="o"))
+        is None
+    )

@@ -135,7 +135,10 @@ def _apply_rounded_corners(img: Image.Image, radius: int) -> Image.Image:
 
     # Resize to expected card dimensions if needed
     if img.size != (CARD_WIDTH, CARD_HEIGHT):
-        img = img.resize((CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS)
+        # Pillow types ``size`` as possibly a numpy array; numpy is not installed.
+        img = img.resize(  # pyright: ignore[reportUnknownMemberType]
+            (CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS
+        )
 
     mask = _make_rounded_mask(CARD_WIDTH, CARD_HEIGHT, radius)
     output = Image.new("RGBA", (CARD_WIDTH, CARD_HEIGHT), (0, 0, 0, 0))

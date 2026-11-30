@@ -221,7 +221,7 @@ logging, cache eviction) and tighten static type checks.
 
 ### Work
 
-- [ ] **Test slash command execution and autocomplete**
+- [x] **Test slash command execution and autocomplete**
       ([tests/test_bot.py](tests/test_bot.py))
   - Exercise `name_autocomplete` (normal matches, >25/100-char clamping,
     timeout, and exception fallback).
@@ -229,7 +229,7 @@ logging, cache eviction) and tighten static type checks.
     `/price`, `/rules`, `/legality`, `/art`, `/random`, `/help`) including
     empty-query rejection, rate-limit ephemeral responses, deferred followups,
     and unexpected-error recovery.
-- [ ] **Close remaining module coverage blind spots**
+- [x] **Close remaining module coverage blind spots**
   - Add a new test module for [src/mtg_card_bot/__main__.py](src/mtg_card_bot/__main__.py)
     (currently 0% coverage) covering config load/validation errors and graceful
     shutdown signaling.
@@ -245,10 +245,10 @@ logging, cache eviction) and tighten static type checks.
   - Rename `test_compose_produces_valid_png` in
     [tests/test_grid.py](tests/test_grid.py) to reflect JPEG output, and move
     the duplicated `make_card()` helpers into [tests/conftest.py](tests/conftest.py).
-- [ ] **Tighten Pyright to strict mode** ([pyproject.toml](pyproject.toml))
+- [x] **Tighten Pyright to strict mode** ([pyproject.toml](pyproject.toml))
   - Switch `[tool.pyright]` `typeCheckingMode` from `"standard"` to `"strict"`
     and resolve any surfaced typing issues cleanly without blanket ignores.
-- [ ] **Keep documentation layouts accurate**
+- [x] **Keep documentation layouts accurate**
       ([README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md))
   - Update the `tests/` layout in both [README.md](README.md) and
     [CONTRIBUTING.md](CONTRIBUTING.md) in the same commit as any added or
@@ -256,11 +256,11 @@ logging, cache eviction) and tighten static type checks.
 
 ### Acceptance criteria
 
-- [ ] Slash commands, autocomplete, `__main__.py`, `logging.py`, and `_TTLCache`
+- [x] Slash commands, autocomplete, `__main__.py`, `logging.py`, and `_TTLCache`
       all have direct offline test coverage.
-- [ ] Overall branch coverage is substantially above the 79% baseline (target
+- [x] Overall branch coverage is substantially above the 79% baseline (target
       90%+ with no 0% modules).
-- [ ] `uv run pyright` passes cleanly in `strict` mode (or any intentionally
+- [x] `uv run pyright` passes cleanly in `strict` mode (or any intentionally
       relaxed rule is explicitly justified in [pyproject.toml](pyproject.toml)).
 
 ---

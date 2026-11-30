@@ -31,7 +31,7 @@ Discord bot for fast Magic: The Gathering card lookups with live pricing, legali
 | Images | Pillow |
 | Packaging | `pyproject.toml` + Hatchling |
 | Lint / format | Ruff |
-| Type checking | Pyright |
+| Type checking | Pyright (strict) |
 | Tests | pytest |
 
 ## Quick Start
@@ -148,6 +148,7 @@ src/mtg_card_bot/
   query.py      - parsing of brackets, modifiers, and Scryfall syntax
   scryfall.py   - rate-limited, caching Scryfall client and card models
 tests/
+  conftest.py   - puts src on the path; shared Scryfall card builders
   test_*.py     - focused tests per module, all offline
 ```
 

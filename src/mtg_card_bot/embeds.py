@@ -68,7 +68,7 @@ def _footer(card: Card) -> str:
 
 
 def _cost_line(card: Card) -> str:
-    parts = []
+    parts: list[str] = []
     mana_cost = card.get_mana_cost()
     if mana_cost:
         parts.append(f"**Mana Cost:** {mana_cost}")

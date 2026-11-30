@@ -1,3 +1,6 @@
+from typing import Any
+
+from conftest import make_card as base_card
 from mtg_card_bot.embeds import (
     EMBED_TOTAL_LIMIT,
     art_embed,
@@ -14,10 +17,10 @@ from mtg_card_bot.query import CardRequest
 from mtg_card_bot.scryfall import Card
 
 
-def make_card(**extra: object) -> Card:
-    return Card(
-        {
-            "object": "card",
+def make_card(**extra: Any) -> Card:
+    """Alpha Sol Ring, with any field overridden."""
+    return base_card(
+        **{
             "id": "id-1",
             "name": "Sol Ring",
             "scryfall_uri": "https://scryfall.com/card/lea/270/sol-ring",

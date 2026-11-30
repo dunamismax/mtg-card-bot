@@ -1,3 +1,5 @@
+# These tests check internal helpers directly.
+# pyright: reportPrivateUsage=false
 import io
 from collections.abc import Callable
 from typing import Any, cast
@@ -79,7 +81,7 @@ class TestGridLayout:
 
 
 class TestGridComposition:
-    async def test_compose_produces_valid_png(self) -> None:
+    async def test_compose_produces_valid_jpeg(self) -> None:
         test_image_bytes = _make_test_card_image()
 
         def handler(request: httpx.Request) -> httpx.Response:

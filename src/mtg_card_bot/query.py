@@ -360,7 +360,7 @@ def split_multi_query(content: str) -> list[str]:
 
 def name_search_query(words: list[str]) -> str:
     """Build a Scryfall query that matches card names containing every word."""
-    terms = []
+    terms: list[str] = []
     for word in words:
         cleaned = word.replace('"', "").replace("\\", "")
         if cleaned:
