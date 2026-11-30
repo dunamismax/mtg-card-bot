@@ -1,6 +1,7 @@
 """Server-side card grid image compositor for multi-card lookups."""
 
 import asyncio
+import functools
 import io
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,23 @@ PLACEHOLDER_TEXT_COLOR = (180, 180, 180)
 IMAGE_ACCEPT = "image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5"
 GRID_IMAGE_FORMATS = ("normal", "large", "small")
 GRID_FILENAME = "cards.jpg"
+
+
+def make_image_client() -> httpx.AsyncClient:
+    """HTTP client for card images on ``cards.scryfall.io``.
+
+    Image CDN requests use their own client: the CDN has no rate limit and must
+    not queue behind the API client's request spacing. The bot keeps one open
+    for its lifetime so connections are reused between lookups.
+    """
+    return httpx.AsyncClient(
+        timeout=15.0,
+        follow_redirects=True,
+        headers={
+            "User-Agent": ScryfallClient.USER_AGENT,
+            "Accept": IMAGE_ACCEPT,
+        },
+    )
 
 
 def calculate_grid_layout(count: int) -> tuple[int, int]:
@@ -77,8 +95,9 @@ async def _download_image(client: httpx.AsyncClient, url: str) -> Image.Image | 
         return None
 
 
+@functools.lru_cache(maxsize=4)
 def _make_rounded_mask(width: int, height: int, radius: int) -> Image.Image:
-    """Create a rounded-rectangle alpha mask."""
+    """Create a rounded-rectangle alpha mask (cached; callers must not modify it)."""
     mask = Image.new("L", (width, height), 0)
     draw = ImageDraw.Draw(mask)
     draw.rounded_rectangle([(0, 0), (width - 1, height - 1)], radius, fill=255)
@@ -94,7 +113,7 @@ def _make_placeholder(width: int, height: int, card_name: str) -> Image.Image:
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
     except OSError:
-        font = ImageFont.load_default()
+        font = ImageFont.load_default(size=20)
 
     # Word-wrap the name to fit
     text = card_name if len(card_name) <= 30 else card_name[:27] + "..."
@@ -124,7 +143,9 @@ def _apply_rounded_corners(img: Image.Image, radius: int) -> Image.Image:
     return output
 
 
-async def compose_card_grid(cards: list["Card"]) -> io.BytesIO:
+async def compose_card_grid(
+    cards: list["Card"], *, client: httpx.AsyncClient | None = None
+) -> io.BytesIO:
     """Compose the front image of each card into one grid image (JPEG bytes)."""
     if not cards:
         raise ValueError("No cards to compose")
@@ -132,21 +153,26 @@ async def compose_card_grid(cards: list["Card"]) -> io.BytesIO:
         [
             (card.get_display_name(), card.get_best_image_url(GRID_IMAGE_FORMATS))
             for card in cards
-        ]
+        ],
+        client=client,
     )
 
 
-async def compose_card_faces(card: "Card") -> io.BytesIO:
+async def compose_card_faces(
+    card: "Card", *, client: httpx.AsyncClient | None = None
+) -> io.BytesIO:
     """Compose both faces of a double-faced card side by side (JPEG bytes)."""
     urls = card.get_face_image_urls(GRID_IMAGE_FORMATS)
     if len(urls) < 2:
         raise ValueError("Card has fewer than two face images")
     names = [face.name for face in card.card_faces] or [card.get_display_name()]
     labels = [names[i] if i < len(names) else names[0] for i in range(len(urls))]
-    return await compose_images(list(zip(labels, urls, strict=True)))
+    return await compose_images(list(zip(labels, urls, strict=True)), client=client)
 
 
-async def compose_images(items: list[tuple[str, str]]) -> io.BytesIO:
+async def compose_images(
+    items: list[tuple[str, str]], *, client: httpx.AsyncClient | None = None
+) -> io.BytesIO:
     """Compose labelled card images into a single grid image.
 
     Downloads the images concurrently, arranges them in an adaptive grid with
@@ -159,24 +185,24 @@ async def compose_images(items: list[tuple[str, str]]) -> io.BytesIO:
 
     cols, rows = calculate_grid_layout(len(items))
 
-    # Image CDN requests use a dedicated client: cards.scryfall.io has no rate
-    # limit and must not queue behind the API client's request spacing.
-    async with httpx.AsyncClient(
-        timeout=15.0,
-        follow_redirects=True,
-        headers={
-            "User-Agent": ScryfallClient.USER_AGENT,
-            "Accept": IMAGE_ACCEPT,
-        },
-    ) as img_client:
-        raw_images = await asyncio.gather(
-            *[_download_image(img_client, url) for _, url in items]
-        )
+    if client is None:
+        async with make_image_client() as own_client:
+            raw_images = await _download_all(own_client, items)
+    else:
+        raw_images = await _download_all(client, items)
 
     if not any(image is not None for image in raw_images):
         raise RuntimeError("All card image downloads failed")
 
     return await asyncio.to_thread(_render_grid, items, raw_images, cols, rows)
+
+
+async def _download_all(
+    client: httpx.AsyncClient, items: list[tuple[str, str]]
+) -> list[Image.Image | None]:
+    return list(
+        await asyncio.gather(*(_download_image(client, url) for _, url in items))
+    )
 
 
 def _render_grid(

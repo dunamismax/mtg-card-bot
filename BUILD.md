@@ -139,7 +139,7 @@ and config validation genuinely reliable, and remove dead or redundant code.
 
 ### Work
 
-- [ ] **Pool the card-image HTTP client and cache grid helpers**
+- [x] **Pool the card-image HTTP client and cache grid helpers**
       ([src/mtg_card_bot/grid.py](src/mtg_card_bot/grid.py),
       [src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py))
   - Reuse a persistent `httpx.AsyncClient` for `cards.scryfall.io` downloads
@@ -150,7 +150,7 @@ and config validation genuinely reliable, and remove dead or redundant code.
   - Use `ImageFont.load_default(size=20)` as the fallback in `_make_placeholder`
     so placeholder text renders crisply even without
     `/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`.
-- [ ] **Normalize and unify Scryfall cache keys**
+- [x] **Normalize and unify Scryfall cache keys**
       ([src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py))
   - Normalize card names (casefold + collapse whitespace) and lowercase set
     codes before building cache keys in `_named` and `autocomplete` so
@@ -158,7 +158,7 @@ and config validation genuinely reliable, and remove dead or redundant code.
   - Share or cross-populate cache entries between `/cards/named` (without
     `set_code`) and `/cards/collection` when the same default printing is
     resolved.
-- [ ] **Fix structured JSON logging and sanitize log fields**
+- [x] **Fix structured JSON logging and sanitize log fields**
       ([src/mtg_card_bot/logging.py](src/mtg_card_bot/logging.py),
       [src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py))
   - Emit structured `kwargs` as top-level JSON fields in `JsonFormatter` (via
@@ -169,7 +169,7 @@ and config validation genuinely reliable, and remove dead or redundant code.
   - Escape newlines and control characters in logged context values (especially
     user-supplied queries and usernames) to prevent log injection in plain-text
     journald logs.
-- [ ] **Fail fast on bad config values and clean up dead symbols**
+- [x] **Fail fast on bad config values and clean up dead symbols**
       ([src/mtg_card_bot/config.py](src/mtg_card_bot/config.py),
       [src/mtg_card_bot/errors.py](src/mtg_card_bot/errors.py),
       [src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py))
@@ -182,10 +182,10 @@ and config validation genuinely reliable, and remove dead or redundant code.
   - Remove unused symbols (`MTGConfig.bot_name`, `MTGConfig.debug_mode`,
     `ErrorType.DEPENDENCY`, `ErrorType.PERMISSION`,
     `ScryfallClient.get_card_by_exact_name`) unless a real caller is added.
-- [ ] **Align package metadata and decide on `manage_bot.py`**
+- [x] **Align package metadata and decide on `manage_bot.py`**
       ([pyproject.toml](pyproject.toml),
       [src/mtg_card_bot/__init__.py](src/mtg_card_bot/__init__.py),
-      [manage_bot.py](manage_bot.py))
+      `manage_bot.py`)
   - Update `Development Status :: 4 - Beta` to `5 - Production/Stable` in
     [pyproject.toml](pyproject.toml).
   - Raise `"discord.py>=2.4.0"` in [pyproject.toml](pyproject.toml) to match
@@ -193,7 +193,9 @@ and config validation genuinely reliable, and remove dead or redundant code.
   - Derive `__version__` in [src/mtg_card_bot/__init__.py](src/mtg_card_bot/__init__.py)
     from `importlib.metadata.version("mtg-card-bot")` with a safe fallback so
     version numbers cannot drift from [pyproject.toml](pyproject.toml).
-  - Either retire [manage_bot.py](manage_bot.py) in favor of `uv run mtg-card-bot`
+  - Decision: `manage_bot.py` is retired; `uv run mtg-card-bot` is the local
+    entrypoint and systemd runs production.
+  - Either retire `manage_bot.py` in favor of `uv run mtg-card-bot`
     or slim it down so its `.env` precedence matches `config.load_env_file` and
     it no longer runs broad `pkill -f` commands. Update [README.md](README.md),
     [CONTRIBUTING.md](CONTRIBUTING.md), and [pyproject.toml](pyproject.toml) in
@@ -201,14 +203,14 @@ and config validation genuinely reliable, and remove dead or redundant code.
 
 ### Acceptance criteria
 
-- [ ] Card image downloads reuse a pooled `httpx.AsyncClient` closed cleanly on
+- [x] Card image downloads reuse a pooled `httpx.AsyncClient` closed cleanly on
       bot shutdown.
-- [ ] Cache hits work across casing/whitespace differences and between single
+- [x] Cache hits work across casing/whitespace differences and between single
       and batch lookups.
-- [ ] `MTG_JSON_LOGGING=true` emits valid JSON with structured top-level keys
+- [x] `MTG_JSON_LOGGING=true` emits valid JSON with structured top-level keys
       and exception tracebacks when present.
-- [ ] Invalid numeric env vars fail fast during config validation.
-- [ ] All verification gates pass.
+- [x] Invalid numeric env vars fail fast during config validation.
+- [x] All verification gates pass.
 
 ---
 

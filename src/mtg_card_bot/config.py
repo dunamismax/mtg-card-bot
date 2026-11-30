@@ -1,45 +1,69 @@
 """Configuration management for the MTG Card Discord bot."""
 
+import math
 import os
 from pathlib import Path
 
+TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
+FALSE_WORDS = frozenset({"false", "0", "no", "off"})
+
+
+def _raw(key: str) -> str | None:
+    """The variable's value, or None when it is unset or blank."""
+    value = os.getenv(key)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
 
 def get_bool(key: str, default: bool = False) -> bool:
-    """Get boolean environment variable with default."""
-    value = os.getenv(key)
+    """Get a boolean environment variable, failing fast on unknown words."""
+    value = _raw(key)
     if value is None:
         return default
-    return value.lower() in ("true", "1", "yes", "on")
+    lowered = value.lower()
+    if lowered in TRUE_WORDS:
+        return True
+    if lowered in FALSE_WORDS:
+        return False
+    raise ValueError(f"{key} must be true or false, got {value!r}")
 
 
 def get_int(key: str, default: int = 0) -> int:
-    """Get integer environment variable with default."""
-    value = os.getenv(key)
+    """Get an integer environment variable, failing fast on malformed values."""
+    value = _raw(key)
     if value is None:
         return default
     try:
         return int(value)
     except ValueError:
-        return default
+        raise ValueError(f"{key} must be a whole number, got {value!r}") from None
 
 
 def get_float(key: str, default: float = 0.0) -> float:
-    """Get float environment variable with default."""
-    value = os.getenv(key)
+    """Get a number environment variable, failing fast on malformed values."""
+    value = _raw(key)
     if value is None:
         return default
     try:
-        return float(value)
+        number = float(value)
     except ValueError:
-        return default
+        raise ValueError(f"{key} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{key} must be a finite number, got {value!r}")
+    return number
 
 
 def load_env_file(env_file: Path) -> None:
-    """Load environment variables from .env file if it exists."""
+    """Load variables from a .env file without overriding the environment.
+
+    A variable already present in the environment wins, even when it is set
+    to an empty string (``MTG_COMMAND_PREFIX=`` disables prefix commands).
+    """
     if not env_file.exists():
         return
 
-    with open(env_file) as f:
+    with open(env_file, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line == "" or line.startswith("#"):
@@ -51,22 +75,22 @@ def load_env_file(env_file: Path) -> None:
                 value = value.strip()
 
                 # Remove quotes if present
-                if (value.startswith('"') and value.endswith('"')) or (
-                    value.startswith("'") and value.endswith("'")
-                ):
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                     value = value[1:-1]
 
-                # Only set if not already set by system environment
-                if not os.getenv(key):
+                if key not in os.environ:
                     os.environ[key] = value
 
 
 class MTGConfig:
-    """Configuration for MTG Card bot."""
+    """Configuration for MTG Card bot.
 
-    def __init__(self):
+    Malformed values raise ValueError here, so a bad deployment fails at
+    startup instead of silently running with defaults.
+    """
+
+    def __init__(self) -> None:
         self.discord_token = os.getenv("MTG_DISCORD_TOKEN", "")
-        self.bot_name = "MTG Card Bot"
         self.command_prefix = os.getenv("MTG_COMMAND_PREFIX", "!")
         self.log_level = os.getenv(
             "MTG_LOG_LEVEL", os.getenv("LOG_LEVEL", "info")
@@ -74,7 +98,6 @@ class MTGConfig:
         self.json_logging = get_bool(
             "MTG_JSON_LOGGING", get_bool("JSON_LOGGING", False)
         )
-        self.debug_mode = get_bool("DEBUG", False)
         # Sustained rate: one lookup per cooldown seconds, with short bursts
         # of up to command_burst lookups allowed.
         self.command_cooldown = get_float("MTG_COMMAND_COOLDOWN", 2.0)
@@ -87,9 +110,6 @@ class MTGConfig:
         """Validate the configuration after loading."""
         if not self.discord_token:
             raise ValueError("MTG_DISCORD_TOKEN is required")
-
-        if not self.bot_name:
-            raise ValueError("bot_name is required")
 
         if self.command_cooldown < 0:
             raise ValueError("MTG_COMMAND_COOLDOWN must be zero or positive")

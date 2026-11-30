@@ -7,6 +7,7 @@ import httpx
 import pytest
 from PIL import Image
 
+from mtg_card_bot import grid
 from mtg_card_bot.grid import (
     CARD_HEIGHT,
     CARD_WIDTH,
@@ -15,6 +16,7 @@ from mtg_card_bot.grid import (
     calculate_grid_layout,
     compose_card_faces,
     compose_card_grid,
+    make_image_client,
 )
 from mtg_card_bot.scryfall import Card, ScryfallClient
 
@@ -203,3 +205,68 @@ async def test_ten_card_grid_stays_small() -> None:
         result = await compose_card_grid(cards)
 
     assert len(result.getvalue()) < 8 * 1024 * 1024
+
+
+async def test_shared_client_is_reused_and_left_open() -> None:
+    payload = _make_test_card_image()
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, content=payload)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        cards = [_make_fake_card(name=f"Card {i}") for i in range(2)]
+        with patch("mtg_card_bot.grid.httpx.AsyncClient") as factory:
+            await compose_card_grid(cards, client=client)
+            await compose_card_grid(cards, client=client)
+        factory.assert_not_called()
+        assert not client.is_closed
+        assert len(requests) == 4
+    finally:
+        await client.aclose()
+
+
+async def test_image_client_sends_the_bot_user_agent() -> None:
+    client = make_image_client()
+    try:
+        assert client.headers["User-Agent"] == ScryfallClient.USER_AGENT
+        assert client.headers["Accept"] == IMAGE_ACCEPT
+    finally:
+        await client.aclose()
+
+
+def test_rounded_mask_is_cached() -> None:
+    grid._make_rounded_mask.cache_clear()
+    first = grid._make_rounded_mask(CARD_WIDTH, CARD_HEIGHT, 16)
+    second = grid._make_rounded_mask(CARD_WIDTH, CARD_HEIGHT, 16)
+
+    assert first is second
+    assert grid._make_rounded_mask.cache_info().hits == 1
+
+
+def test_placeholder_falls_back_to_a_sized_default_font(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_truetype = grid.ImageFont.truetype
+
+    def missing_font(font: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(font, str):
+            raise OSError("no DejaVu")
+        return original_truetype(font, *args, **kwargs)
+
+    sizes: list[float | None] = []
+    original = grid.ImageFont.load_default
+
+    def load_default(size: float | None = None) -> Any:
+        sizes.append(size)
+        return original(size=size)
+
+    monkeypatch.setattr(grid.ImageFont, "truetype", missing_font)
+    monkeypatch.setattr(grid.ImageFont, "load_default", load_default)
+
+    image = grid._make_placeholder(CARD_WIDTH, CARD_HEIGHT, "A" * 40)
+
+    assert sizes == [20]
+    assert image.size == (CARD_WIDTH, CARD_HEIGHT)

@@ -581,3 +581,73 @@ def test_mana_cost_joins_faces_of_modal_cards() -> None:
     assert split.get_mana_cost() == "{1}{R} // {1}{U}"
     assert transform.get_mana_cost() == "{U}"
     assert reversible.get_mana_cost() == "{2}{U} // {2}{U}"
+
+
+async def test_name_cache_ignores_case_and_spacing() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/cards/autocomplete":
+            return httpx.Response(200, json={"data": ["Opt"]})
+        return httpx.Response(200, json=_card_json("Lightning Bolt"))
+
+    client = await _make_mock_client(handler)
+    try:
+        await client.get_card_by_name("Lightning Bolt")
+        await client.get_card_by_name("  lightning   BOLT ")
+        await client.get_card_by_name("Lightning Bolt", "LEA")
+        await client.get_card_by_name("lightning bolt", "lea")
+        await client.autocomplete("Op")
+        await client.autocomplete("op")
+    finally:
+        await client.close()
+
+    assert paths == ["/cards/named", "/cards/named", "/cards/autocomplete"]
+
+
+async def test_single_and_batch_lookups_share_cache_entries() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/cards/collection":
+            return httpx.Response(
+                200, json={"data": [_card_json("Opt"), _card_json("Shock")]}
+            )
+        return httpx.Response(200, json=_card_json("Lightning Bolt"))
+
+    client = await _make_mock_client(handler)
+    try:
+        await client.get_card_by_name("lightning bolt")
+        batch = await client.get_cards_by_names(["Lightning Bolt"])
+        await client.get_cards_by_names(["Opt", "Shock"])
+        single = await client.get_card_by_name("opt")
+    finally:
+        await client.close()
+
+    assert paths == ["/cards/named", "/cards/collection"]
+    assert batch["lightning bolt"].name == "Lightning Bolt"
+    assert single.name == "Opt"
+
+
+async def test_tokens_are_not_shared_between_caches() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"data": [_card_json("Treasure", layout="token")]}
+            if request.url.path == "/cards/collection"
+            else _card_json("Treasure", layout="token"),
+        )
+
+    client = await _make_mock_client(handler)
+    try:
+        await client.get_card_by_name("treasure")
+        await client.get_cards_by_names(["Treasure"])
+    finally:
+        await client.close()
+
+    assert paths == ["/cards/named", "/cards/collection"]

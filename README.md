@@ -28,6 +28,7 @@ Discord bot for fast Magic: The Gathering card lookups with live pricing, legali
 | Package manager | `uv` |
 | Discord client | `discord.py` |
 | HTTP client | `httpx` |
+| Images | Pillow |
 | Packaging | `pyproject.toml` + Hatchling |
 | Lint / format | Ruff |
 | Type checking | Pyright |
@@ -57,12 +58,11 @@ cp .env.example .env
 ### Run
 
 ```bash
-# direct package entrypoint
 uv run mtg-card-bot
-
-# or use the local manager helper
-uv run python manage_bot.py start
 ```
+
+Stop it with Ctrl-C; the bot closes its Discord session and HTTP clients
+before it exits.
 
 ## Configuration
 
@@ -72,13 +72,17 @@ environment (production; see [Deployment Notes](#deployment-notes)):
 | Variable | Description | Default |
 | --- | --- | --- |
 | `MTG_DISCORD_TOKEN` | Discord bot token | required |
-| `MTG_COMMAND_PREFIX` | Command prefix | `!` |
+| `MTG_COMMAND_PREFIX` | Command prefix; set it empty to turn prefix commands off | `!` |
 | `MTG_LOG_LEVEL` | `debug`, `info`, `warning`, `error` | `info` |
-| `MTG_JSON_LOGGING` | Emit JSON logs | `false` |
+| `MTG_JSON_LOGGING` | One JSON object per line, context as top-level fields | `false` |
 | `MTG_COMMAND_COOLDOWN` | Seconds per lookup once a user's burst is spent (`0` disables) | `2.0` |
 | `MTG_COMMAND_BURST` | Lookups a user can make back to back | `3` |
 | `MTG_CACHE_TTL` | Seconds to cache Scryfall responses (`0` disables) | `21600` |
 | `MTG_SYNC_COMMANDS` | Register slash commands at startup | `true` |
+
+A variable already set in the environment wins over `.env`, even when it is
+empty. A malformed number or boolean stops the bot at startup with a message
+naming the variable, instead of silently falling back to the default.
 
 Slash commands appear in servers where the bot was invited with the
 `applications.commands` scope. Message lookups need the Message Content intent.
@@ -145,7 +149,6 @@ src/mtg_card_bot/
   scryfall.py   - rate-limited, caching Scryfall client and card models
 tests/
   test_*.py     - focused tests per module, all offline
-manage_bot.py   - local process manager for start/stop/status/logs
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and repo conventions.

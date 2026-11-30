@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-import traceback
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -14,7 +13,12 @@ import discord
 from discord import app_commands
 
 from . import config, embeds, logging
-from .grid import GRID_FILENAME, compose_card_faces, compose_card_grid
+from .grid import (
+    GRID_FILENAME,
+    compose_card_faces,
+    compose_card_grid,
+    make_image_client,
+)
 from .lookup import CardResolver, Resolution, comma_split_requests
 from .query import (
     MAX_CARDS_PER_MESSAGE,
@@ -117,6 +121,7 @@ class MTGCardBot(discord.Client):
         self.logger = logging.with_component("mtg_card_bot")
         self.scryfall_client = ScryfallClient(cache_ttl=cfg.cache_ttl)
         self.resolver = CardResolver(self.scryfall_client)
+        self.image_client = make_image_client()
         self.tree = app_commands.CommandTree(self)
 
         # Duplicate suppression: (author, normalized content) -> timestamp
@@ -178,9 +183,7 @@ class MTGCardBot(discord.Client):
     ) -> None:
         """Called when an event handler raises an exception."""
         self.logger.error(
-            "Unhandled exception in event handler",
-            event=event_method,
-            error=traceback.format_exc(),
+            "Unhandled exception in event handler", event=event_method, exc_info=True
         )
 
     async def close(self) -> None:
@@ -194,6 +197,10 @@ class MTGCardBot(discord.Client):
             await self.scryfall_client.close()
         except Exception as e:
             self.logger.warning("Error closing scryfall client", error=str(e))
+        try:
+            await self.image_client.aclose()
+        except Exception as e:
+            self.logger.warning("Error closing image client", error=str(e))
         self._recent_commands.clear()
         self._processed_message_ids.clear()
         self._rate_buckets.clear()
@@ -517,7 +524,7 @@ class MTGCardBot(discord.Client):
         embed = embeds.multi_embed(found, failed)
         cards = [r.card for r in found if r.card is not None]
         try:
-            buffer = await compose_card_grid(cards)
+            buffer = await compose_card_grid(cards, client=self.image_client)
         except Exception as e:
             self.logger.warning("Grid composition failed", error=str(e))
         else:
@@ -533,7 +540,7 @@ class MTGCardBot(discord.Client):
         if len(faces) < 2:
             return None, None, None
         try:
-            buffer = await compose_card_faces(card)
+            buffer = await compose_card_faces(card, client=self.image_client)
         except Exception as e:
             self.logger.warning("Face composition failed", error=str(e))
             return faces[0], None, faces[1]

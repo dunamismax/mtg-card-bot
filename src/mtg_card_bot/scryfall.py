@@ -284,6 +284,10 @@ def _stats_line(
     return ""
 
 
+def _named_key(mode: str, name_key: str, set_code: str | None) -> str:
+    return f"named:{mode}:{name_key}:{set_code or ''}"
+
+
 def _read_json(response: httpx.Response) -> dict[str, Any]:
     try:
         data = response.json()
@@ -604,27 +608,30 @@ class ScryfallClient:
     # -- card lookups ----------------------------------------------------------
 
     async def _named(self, mode: str, name: str, set_code: str | None) -> Card:
+        name = " ".join(name.split())
         if not name:
             raise errors.create_error(
                 errors.ErrorType.VALIDATION, "Card name cannot be empty"
             )
+        set_code = set_code.lower() if set_code else None
         params = {mode: name}
         if set_code:
             params["set"] = set_code
         query = urlencode(params, quote_via=quote)
-        card = Card(await self._get_json(f"/cards/named?{query}"))
+        # Scryfall's name matching ignores case and spacing; so does the cache.
+        key = _named_key(mode, normalize_name(name), set_code)
+        data = await self._get_json(f"/cards/named?{query}", cache_key=key)
+        card = Card(data)
+        if not set_code and card.is_game_card():
+            # The default printing answers exact-name batch lookups too.
+            for name_key in card.name_keys():
+                self.cache.set(f"collection:{name_key}", data)
         self.logger.debug("Retrieved card", card_name=card.name, mode=mode)
         return card
 
     async def get_card_by_name(self, name: str, set_code: str | None = None) -> Card:
         """Look up a card by name using Scryfall's fuzzy matching."""
         return await self._named("fuzzy", name, set_code)
-
-    async def get_card_by_exact_name(
-        self, name: str, set_code: str | None = None
-    ) -> Card:
-        """Look up a card by its exact name."""
-        return await self._named("exact", name, set_code)
 
     async def get_card_by_set_number(self, set_code: str, number: str) -> Card:
         """Look up one printing by set code and collector number."""
@@ -670,6 +677,9 @@ class ScryfallClient:
                     if key in card.name_keys():
                         found[key] = card
                         self.cache.set(f"collection:{key}", raw)
+                        if card.is_game_card():
+                            # A later single lookup of the same name is a hit.
+                            self.cache.set(_named_key("fuzzy", key, None), raw)
                         break
         return found
 
@@ -757,5 +767,8 @@ class ScryfallClient:
         partial = partial.strip()
         if len(partial) < 2:
             return []
-        data = await self._get_json(f"/cards/autocomplete?{urlencode({'q': partial})}")
+        data = await self._get_json(
+            f"/cards/autocomplete?{urlencode({'q': partial})}",
+            cache_key=f"autocomplete:{normalize_name(partial)}",
+        )
         return [name for name in data.get("data", []) if isinstance(name, str)]

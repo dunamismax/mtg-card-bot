@@ -339,7 +339,7 @@ async def test_double_faced_card_shows_both_faces(
     message = await send(bot, "[[delver]]")
 
     sent = message.channel.sent_messages[0]
-    compose.assert_awaited_once_with(dfc)
+    compose.assert_awaited_once_with(dfc, client=bot.image_client)
     assert sent["files"][0].filename == "card-1.jpg"
     assert sent["embeds"][0].image.url == "attachment://card-1.jpg"
 
@@ -441,7 +441,7 @@ async def test_multi_card_sends_grid(
 
     message = await send(bot, text)
 
-    compose.assert_awaited_once_with([bolt, counterspell])
+    compose.assert_awaited_once_with([bolt, counterspell], client=bot.image_client)
     sent = message.channel.sent_messages
     assert len(sent) == 1
     embeds = sent[0]["embeds"]
@@ -554,6 +554,17 @@ def test_prune_state_forgets_old_entries(bot: MTGCardBot) -> None:
     assert list(bot._recent_commands) == [(1, "new")]
     assert bot._processed_message_ids == {}
     assert bot._rate_buckets == {}
+
+
+async def test_close_shuts_the_image_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MTG_DISCORD_TOKEN", "test-token")
+    instance = MTGCardBot(MTGConfig())
+
+    await instance.close()
+
+    assert instance.image_client.is_closed
 
 
 def test_slash_commands_are_registered(bot: MTGCardBot) -> None:

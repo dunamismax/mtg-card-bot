@@ -42,11 +42,11 @@ tests/
   test_embeds.py
   test_errors.py
   test_grid.py
+  test_logging.py
   test_lookup.py
   test_main.py
   test_query.py
   test_scryfall.py
-manage_bot.py
 ```
 
 ## Notes

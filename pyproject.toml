@@ -8,7 +8,7 @@ authors = [{ name = "Stephen Sawyer" }]
 requires-python = ">=3.13"
 keywords = ["discord", "magic-the-gathering", "mtg", "scryfall"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Framework :: AsyncIO",
     "Intended Audience :: End Users/Desktop",
@@ -20,7 +20,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "discord.py>=2.0.0",
+    "discord.py>=2.4.0",
     "httpx>=0.28.1",
     "Pillow>=11.0.0",
 ]
@@ -56,7 +56,6 @@ include = [
     "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
-    "manage_bot.py",
     "src/mtg_card_bot",
     "pyproject.toml",
     "tests",
@@ -71,7 +70,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pyright]
-include = ["manage_bot.py", "src", "tests"]
+include = ["src", "tests"]
 pythonVersion = "3.13"
 typeCheckingMode = "standard"
 reportMissingTypeStubs = "none"

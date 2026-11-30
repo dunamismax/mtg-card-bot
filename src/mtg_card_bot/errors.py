@@ -12,8 +12,6 @@ class ErrorType(str, Enum):  # noqa: UP042 - Keep existing string Enum formattin
     NETWORK = "network_error"
     VALIDATION = "validation_error"
     UNKNOWN = "unknown_error"
-    DEPENDENCY = "dependency_error"
-    PERMISSION = "permission_error"
 
 
 class MTGError(Exception):
