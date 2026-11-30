@@ -25,13 +25,26 @@ FORMAT_NAMES: dict[str, str] = {
     "commander": "Commander",
     "oathbreaker": "Oathbreaker",
     "brawl": "Brawl",
+    "standardbrawl": "Standard Brawl",
+    "alchemy": "Alchemy",
     "historic": "Historic",
     "timeless": "Timeless",
     "pauper": "Pauper",
     "paupercommander": "Pauper Commander",
     "penny": "Penny",
     "duel": "Duel",
+    "premodern": "Premodern",
+    "predh": "PreDH",
 }
+
+# Store and reference links Scryfall includes with each card, in display order.
+PURCHASE_LINKS = {
+    "tcgplayer": "TCGplayer",
+    "cardmarket": "Cardmarket",
+    "cardhoarder": "Cardhoarder",
+}
+RELATED_LINKS = {"edhrec": "EDHREC", "gatherer": "Gatherer"}
+SCRYFALL_SEARCH_URL = "https://scryfall.com/search"
 
 # Scryfall's documented hard limits (https://scryfall.com/docs/api/rate-limits).
 # Exceeding them earns an HTTP 429 and a 30 second lockout for the application.
@@ -114,6 +127,8 @@ class Card:
         self.highres_image = data.get("highres_image", False)
         self.edhrec_rank = data.get("edhrec_rank")
         self.digital = data.get("digital", False)
+        self.purchase_uris: dict[str, str] = data.get("purchase_uris", {}) or {}
+        self.related_uris: dict[str, str] = data.get("related_uris", {}) or {}
 
     # -- names -------------------------------------------------------------
 
@@ -170,6 +185,10 @@ class Card:
     def get_art_crop_url(self) -> str:
         """URL of the illustration only, without the card frame."""
         return self.get_best_image_url(("art_crop",))
+
+    def get_face_art_urls(self) -> list[str]:
+        """Art crops for every printed face (two for transform and MDFC cards)."""
+        return self.get_face_image_urls(("art_crop",))
 
     @staticmethod
     def _pick_image(
@@ -262,6 +281,14 @@ class Card:
         legal = self.get_legality_groups()["legal"]
         return ", ".join(legal) if legal else "Not legal in any major formats"
 
+    def get_purchase_links(self) -> list[tuple[str, str]]:
+        """(store, url) pairs for buying this printing."""
+        return _links(self.purchase_uris, PURCHASE_LINKS)
+
+    def get_related_links(self) -> list[tuple[str, str]]:
+        """(site, url) pairs for reference sites such as EDHREC and Gatherer."""
+        return _links(self.related_uris, RELATED_LINKS)
+
     def get_printing_label(self) -> str:
         """Set name, set code, and collector number, e.g. ``Alpha (LEA) #161``."""
         label = self.set_name
@@ -270,6 +297,26 @@ class Card:
         if self.collector_number:
             label = f"{label} #{self.collector_number}".strip()
         return label
+
+
+def _links(uris: dict[str, str], labels: dict[str, str]) -> list[tuple[str, str]]:
+    return [(label, uris[key]) for key, label in labels.items() if uris.get(key)]
+
+
+def search_url(query: str) -> str:
+    """The Scryfall website search for ``query``, to see every match."""
+    return f"{SCRYFALL_SEARCH_URL}?{urlencode({'q': query})}"
+
+
+class CardSet:
+    """One Magic set from Scryfall's ``/sets`` list."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.code: str = str(data.get("code", ""))
+        self.name: str = str(data.get("name", ""))
+        self.released_at: str = str(data.get("released_at") or "")
+        self.digital: bool = bool(data.get("digital", False))
+        self.card_count: int = int(data.get("card_count") or 0)
 
 
 def _stats_line(
@@ -739,19 +786,35 @@ class ScryfallClient:
         *,
         unique: str | None = None,
     ) -> Card:
-        """Search and return one result.
+        """Search and return one result (see :meth:`pick_from_search`)."""
+        card, _ = await self.pick_from_search(query, order, direction, unique=unique)
+        return card
 
-        With an explicit order the top result is returned; without one a random
+    async def pick_from_search(
+        self,
+        query: str,
+        order: str | None = None,
+        direction: str | None = None,
+        *,
+        unique: str | None = None,
+    ) -> tuple[Card, SearchResult]:
+        """Search and pick one result, returning the whole first page too.
+
+        With an explicit order the top result is picked; without one a random
         card from the first page is picked so repeated queries show variety.
+        The page comes back with the picked card first, so a reply can page
+        through the other matches without another request.
         """
         result = await self.search_cards(query, order, direction, unique=unique)
         if result.total_cards == 0 or not result.data:
             raise errors.create_error(
                 errors.ErrorType.NOT_FOUND, "No cards found matching query"
             )
+        card = result.data[0]
         if order is None and len(result.data) > 1:
-            return random.choice(result.data)
-        return result.data[0]
+            card = random.choice(result.data)
+            result.data = [card, *(c for c in result.data if c is not card)]
+        return card, result
 
     async def get_card_rulings(self, card_id: str) -> list[dict[str, Any]]:
         """Get rulings for a card by its Scryfall ID."""
@@ -761,6 +824,16 @@ class ScryfallClient:
             )
         data = await self._get_json(f"/cards/{quote(card_id)}/rulings")
         return data.get("data", [])
+
+    async def get_sets(self) -> list[CardSet]:
+        """Every Magic set, newest first, cached like other responses."""
+        data = await self._get_json("/sets")
+        items = cast(list[Any], data.get("data") or [])
+        return [
+            CardSet(cast(dict[str, Any], item))
+            for item in items
+            if isinstance(item, dict)
+        ]
 
     async def autocomplete(self, partial: str) -> list[str]:
         """Return up to 20 card names that start with or contain ``partial``."""

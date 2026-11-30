@@ -4,17 +4,22 @@ from conftest import make_card as base_card
 from mtg_card_bot.embeds import (
     EMBED_TOTAL_LIMIT,
     art_embed,
+    card_embed,
     code,
     failure_text,
+    help_embed,
     legality_embed,
     prices_embed,
     rulings_embed,
+    search_embed,
+    text_embed,
     truncate,
+    with_warnings,
 )
 from mtg_card_bot.errors import ErrorType, create_error
 from mtg_card_bot.lookup import Resolution
 from mtg_card_bot.query import CardRequest
-from mtg_card_bot.scryfall import Card
+from mtg_card_bot.scryfall import Card, SearchResult
 
 
 def make_card(**extra: Any) -> Card:
@@ -138,3 +143,111 @@ def test_failure_text_variants() -> None:
     assert "took too long" in failure_text(
         Resolution(CardRequest("bolt"), error=TimeoutError())
     )
+
+
+def test_prices_embed_links_stores_and_references() -> None:
+    card = make_card(
+        purchase_uris={
+            "tcgplayer": "https://tcg.example/sol",
+            "cardmarket": "https://mkm.example/sol",
+            "cardhoarder": "https://ch.example/sol",
+        },
+        related_uris={
+            "gatherer": "https://gatherer.example/sol",
+            "edhrec": "https://edhrec.example/sol",
+            "tcgplayer_infinite_articles": "https://ignored.example",
+        },
+    )
+
+    fields = {str(f.name): str(f.value) for f in prices_embed(card).fields}
+
+    assert fields["Buy"] == (
+        "[TCGplayer](https://tcg.example/sol) · [Cardmarket](https://mkm.example/sol)"
+        " · [Cardhoarder](https://ch.example/sol)"
+    )
+    assert fields["More"] == (
+        "[EDHREC](https://edhrec.example/sol) · "
+        "[Gatherer](https://gatherer.example/sol)"
+    )
+    assert "Buy" not in {str(f.name) for f in prices_embed(make_card()).fields}
+
+
+def test_art_embed_links_the_back_face_art() -> None:
+    dfc = make_card(
+        image_uris={},
+        card_faces=[
+            {"name": "Front", "image_uris": {"art_crop": "front-art.jpg"}},
+            {"name": "Back", "image_uris": {"art_crop": "back-art.jpg"}},
+        ],
+    )
+
+    embed = art_embed(dfc, note="Closest match")
+
+    assert embed.image.url == "front-art.jpg"
+    assert embed.description == "*Closest match*\n[Back face art](back-art.jpg)"
+
+
+def test_text_embed_for_single_and_double_faced_cards() -> None:
+    single = text_embed(make_card(type_line="Artifact", oracle_text="{T}: Add {C}{C}."))
+    dfc = text_embed(
+        make_card(
+            mana_cost="",
+            card_faces=[
+                {"name": "Front", "mana_cost": "{U}", "type_line": "Creature"},
+                {"name": "Back", "type_line": "Creature", "oracle_text": "Flying"},
+            ],
+        )
+    )
+    blank = text_embed(make_card(type_line="", oracle_text="", mana_cost=""))
+
+    assert single.description == "**Mana Cost:** {R}\n*Artifact*\n{T}: Add {C}{C}."
+    assert (dfc.description or "").startswith("**Front {U}**")
+    assert blank.description == "No Oracle text."
+    assert single.thumbnail.url == "small.jpg"
+
+
+def test_card_embed_shows_warnings_and_page_marker() -> None:
+    embed = card_embed(
+        make_card(),
+        query="sol ring foo:bar",
+        warnings=["Unknown keyword “foo” was ignored."],
+        page=(0, 3),
+    )
+
+    assert (embed.description or "").splitlines()[:2] == [
+        "*⚠️ Scryfall: Unknown keyword “foo” was ignored.*",
+        "*Match 1 of 3*",
+    ]
+
+
+def test_with_warnings_folds_lines_into_the_note() -> None:
+    assert with_warnings(None, None) is None
+    assert with_warnings("Closest", ["w"]) == "Closest\n⚠️ Scryfall: w"
+    embed = legality_embed(make_card(), note=with_warnings(None, ["w"]))
+    assert embed.description == "*⚠️ Scryfall: w*"
+
+
+def test_search_embed_pages_and_footer() -> None:
+    result = SearchResult({"total_cards": 500, "warnings": ["Ignored x:y."]})
+    result.data = [
+        make_card(name=f"Goblin {i}", id=f"g{i}", scryfall_uri="") for i in range(15)
+    ]
+
+    first = search_embed("t:goblin", result)
+    second = search_embed("t:goblin", result, page=1)
+
+    first_lines = (first.description or "").splitlines()
+    assert first_lines[0] == "**1.** Goblin 0 · {R} · Instant · $1000.00"
+    assert "*⚠️ Scryfall: Ignored x:y.*" in first_lines
+    assert first.footer.text == (
+        "1-10 of 500 matches • Page 1 of 2 • Open the title for every match on Scryfall"
+    )
+    assert (second.description or "").startswith("**11.** Goblin 10")
+
+
+def test_help_mentions_search_text_and_buttons() -> None:
+    fields = {str(f.name): str(f.value) for f in help_embed("!").fields}
+
+    assert "`!search t:goblin c:r`" in fields["Search"]
+    assert "`!text name`" in fields["What to show"]
+    assert "Buttons" in fields["What to show"]

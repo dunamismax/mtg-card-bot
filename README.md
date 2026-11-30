@@ -10,9 +10,14 @@ Discord bot for fast Magic: The Gathering card lookups with live pricing, legali
   up: ambiguous names (`bolt`) return the most-played match, chatty input
   (`generous pup would go good in that`) finds the card, comma lists split into
   several cards, and true misses get "did you mean" suggestions
-- Prices (with the cheapest paper printing), format legality including bans
-  and restrictions, official rulings, art crops, and specific printings by set
-  code or collector number
+- Prices (with the cheapest paper printing and store links), format legality
+  including bans and restrictions, official rulings, art crops, Oracle text,
+  and specific printings by set code or collector number
+- Buttons under a single-card reply show prices, rulings, legality, Oracle text
+  and art privately; ◀ ▶ page through the other matches of an ambiguous name or
+  search, and the requester can delete the reply
+- `!search` lists every match of a Scryfall search with a link to the full
+  results, and Scryfall's warnings about ignored search terms are shown
 - Double-faced cards show both faces; multi-card lookups return one composite
   image of up to 10 cards
 - Replies thread to the request, editing a message re-runs a fixed lookup, and
@@ -79,6 +84,7 @@ environment (production; see [Deployment Notes](#deployment-notes)):
 | `MTG_COMMAND_BURST` | Lookups a user can make back to back | `3` |
 | `MTG_CACHE_TTL` | Seconds to cache Scryfall responses (`0` disables) | `21600` |
 | `MTG_SYNC_COMMANDS` | Register slash commands at startup | `true` |
+| `MTG_DEV_GUILD_ID` | Register slash commands only in this server, instantly (for testing) | unset |
 
 A variable already set in the environment wins over `.env`, even when it is
 empty. A malformed number or boolean stops the bot at startup with a message
@@ -86,6 +92,8 @@ naming the variable, instead of silently falling back to the default.
 
 Slash commands appear in servers where the bot was invited with the
 `applications.commands` scope. Message lookups need the Message Content intent.
+Global command changes can take a while to reach every server; set
+`MTG_DEV_GUILD_ID` to a test server's ID to see them there at once.
 
 ## Usage
 
@@ -93,7 +101,9 @@ Slash commands appear in servers where the bot was invited with the
 
 - `[[Lightning Bolt]]` anywhere in a message, or several: `[[Bolt]] [[Counterspell]]`
 - `!lightning bolt`, or a list: `!bolt; counterspell; doom blade` (up to 10 cards)
-- `/card`, `/price`, `/rules`, `/legality`, `/art`, `/random`, `/help`
+- `/card`, `/price`, `/image`, `/art`, `/rules`, `/legality`, `/text`, `/random`,
+  `/search`, `/help`; `/card`, `/price`, `/image` and `/art` take an optional
+  `set` (with autocomplete) and collector `number`
 - `!random`, `!random t:dragon r:mythic` or `[[random|MH3]]` for a random card
 - `!help` (aliases `!h`, `!?`) for the in-Discord guide
 
@@ -106,7 +116,21 @@ Slash commands appear in servers where the bot was invited with the
 | `[[$name]]` | `!price name` | Prices for the printing and the cheapest paper printing |
 | `[[?name]]` | `!rules name` | Official rulings |
 | `[[#name]]` | `!legal name` | Legal, restricted, banned, and not-legal formats |
-| | `!art name` | The illustration without the frame |
+| | `!art name` | The illustration without the frame (and a link to the back face's) |
+| | `!text name` | Mana cost, type line, Oracle text and stats as text |
+
+A reply about one card has buttons: **Prices**, **Rulings**, **Legality**,
+**Oracle Text** and **Art** answer only the person who pressed them. When a name
+or search matched several cards, **◀ Prev** and **▶ Next** page through them,
+and **Delete** removes the reply; only the person who asked can page or delete.
+The buttons go away after five minutes. Paging reuses what was already fetched,
+so it costs no Scryfall requests.
+
+### Searching
+
+- `!search t:goblin c:r mv<=2` or `/search` lists the matches, ten at a time,
+  with mana cost, type and price; the title links to every match on Scryfall
+- `order:` and `dir:` work as in lookups: `!search t:dragon order:usd dir:desc`
 
 ### Printings and search syntax
 
@@ -147,6 +171,7 @@ src/mtg_card_bot/
   lookup.py     - card resolution with typo and ambiguity fallbacks
   query.py      - parsing of brackets, modifiers, and Scryfall syntax
   scryfall.py   - rate-limited, caching Scryfall client and card models
+  views.py      - buttons for card details, paging, and deleting replies
 tests/
   conftest.py   - puts src on the path; shared Scryfall card builders
   test_*.py     - focused tests per module, all offline

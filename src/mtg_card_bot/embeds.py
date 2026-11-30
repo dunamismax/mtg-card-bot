@@ -12,8 +12,8 @@ import discord
 
 from . import errors
 from .lookup import Resolution
-from .query import has_filter_parameters
-from .scryfall import Card
+from .query import CardRequest, has_filter_parameters
+from .scryfall import Card, SearchResult, search_url
 
 COLOR_DEFAULT = 0x9B59B6
 COLOR_MULTI = 0x5865F2
@@ -26,6 +26,8 @@ FIELD_VALUE_LIMIT = 1024
 FOOTER_LIMIT = 2048
 EMBED_TOTAL_LIMIT = 6000
 MAX_RULINGS = 12
+SEARCH_PAGE_SIZE = 10
+WARNING_PREFIX = "⚠️ Scryfall: "
 
 RARITY_COLORS = {
     "mythic": 0xFF8C00,  # Dark orange
@@ -78,6 +80,27 @@ def _cost_line(card: Card) -> str:
     return " · ".join(parts)
 
 
+def _warning_lines(warnings: list[str] | None) -> list[str]:
+    return [WARNING_PREFIX + truncate(warning, 300) for warning in warnings or []]
+
+
+def _link_line(links: list[tuple[str, str]]) -> str:
+    return " · ".join(f"[{label}]({url})" for label, url in links)
+
+
+def with_warnings(note: str | None, warnings: list[str] | None) -> str | None:
+    """Fold Scryfall's search warnings into a note shown in italics."""
+    parts = [note] if note else []
+    parts.extend(_warning_lines(warnings))
+    return "\n".join(parts) if parts else None
+
+
+def _note_text(note: str | None) -> str | None:
+    if not note:
+        return None
+    return "\n".join(f"*{line}*" for line in note.split("\n"))
+
+
 def _add_legality_fields(embed: discord.Embed, card: Card) -> None:
     legality_text = card.get_format_legalities()
     if legality_text:
@@ -99,13 +122,21 @@ def card_embed(
     query: str | None = None,
     image_url: str | None = None,
     back_face_url: str | None = None,
+    warnings: list[str] | None = None,
+    page: tuple[int, int] | None = None,
 ) -> discord.Embed:
-    """The main lookup result: card image, cost, prices, and legality."""
+    """The main lookup result: card image, cost, prices, and legality.
+
+    ``page`` is ``(index, count)`` when the reply pages through matches.
+    """
     lines: list[str] = []
     if note:
         lines.append(f"*{note}*")
     elif query and query != "random" and has_filter_parameters(query):
         lines.append(f"*Filtered result for: {code(query)}*")
+    lines.extend(f"*{line}*" for line in _warning_lines(warnings))
+    if page is not None and page[1] > 1:
+        lines.append(f"*Match {page[0] + 1} of {page[1]}*")
 
     has_image = bool(image_url) or card.has_image()
     if not has_image:
@@ -135,7 +166,7 @@ def image_embed(
     back_face_url: str | None = None,
 ) -> discord.Embed:
     """Just the card image (``[[!name]]``)."""
-    lines = [f"*{note}*"] if note else []
+    lines = [_note_text(note) or ""] if note else []
     if back_face_url:
         lines.append(f"[View back face]({back_face_url})")
     embed = _base_embed(card, "\n".join(lines) if lines else None)
@@ -148,9 +179,13 @@ def image_embed(
 
 
 def art_embed(card: Card, *, note: str | None = None) -> discord.Embed:
-    """The illustration without the frame."""
-    embed = _base_embed(card, f"*{note}*" if note else None)
-    art = card.get_art_crop_url()
+    """The illustration without the frame, linking the back face's art too."""
+    lines = [_note_text(note) or ""] if note else []
+    faces = card.get_face_art_urls()
+    if len(faces) > 1:
+        lines.append(f"[Back face art]({faces[1]})")
+    embed = _base_embed(card, "\n".join(lines) if lines else None)
+    art = faces[0] if faces else card.get_art_crop_url()
     if art:
         embed.set_image(url=art)
     else:
@@ -168,7 +203,7 @@ def prices_embed(
     card: Card, *, cheapest: Card | None = None, note: str | None = None
 ) -> discord.Embed:
     """Prices for this printing and the cheapest paper printing (``[[$name]]``)."""
-    embed = _base_embed(card, f"*{note}*" if note else None)
+    embed = _base_embed(card, _note_text(note))
     embed.add_field(
         name=truncate(f"This printing — {card.get_printing_label()}", FIELD_NAME_LIMIT),
         value=card.get_price_summary() or "No price data",
@@ -192,6 +227,18 @@ def prices_embed(
             value=truncate(f"{price} — {link}", FIELD_VALUE_LIMIT),
             inline=False,
         )
+    buy = card.get_purchase_links()
+    if buy:
+        embed.add_field(
+            name="Buy", value=truncate(_link_line(buy), FIELD_VALUE_LIMIT), inline=False
+        )
+    related = card.get_related_links()
+    if related:
+        embed.add_field(
+            name="More",
+            value=truncate(_link_line(related), FIELD_VALUE_LIMIT),
+            inline=False,
+        )
     thumbnail = card.get_best_image_url(("small", "normal"))
     if thumbnail:
         embed.set_thumbnail(url=thumbnail)
@@ -201,7 +248,7 @@ def prices_embed(
 
 def legality_embed(card: Card, *, note: str | None = None) -> discord.Embed:
     """Format legality grouped by status (``[[#name]]``)."""
-    embed = _base_embed(card, f"*{note}*" if note else None)
+    embed = _base_embed(card, _note_text(note))
     groups = card.get_legality_groups()
     for status, label in (
         ("legal", "Legal"),
@@ -236,7 +283,7 @@ def rulings_embed(
         title=truncate(f"Rulings for {name}", TITLE_LIMIT),
         url=card.scryfall_uri or None,
         color=rarity_color(card.rarity),
-        description=f"*{note}*" if note else None,
+        description=_note_text(note),
     )
     footer_reserve = 120
     budget = EMBED_TOTAL_LIMIT - len(embed) - footer_reserve
@@ -259,6 +306,84 @@ def rulings_embed(
     else:
         embed.set_footer(text=f"{len(rulings)} ruling(s) found.")
     return embed
+
+
+def text_embed(card: Card, *, note: str | None = None) -> discord.Embed:
+    """Mana cost, type line, Oracle text and stats as text (``!text``).
+
+    Readable on phones and by screen readers, unlike the card image.
+    """
+    lines = [_note_text(note) or ""] if note else []
+    mana_cost = card.get_mana_cost()
+    if mana_cost and not card.card_faces:
+        lines.append(f"**Mana Cost:** {mana_cost}")
+    rules_text = card.get_rules_text()
+    lines.append(rules_text or "No Oracle text.")
+    embed = _base_embed(card, "\n".join(lines))
+    thumbnail = card.get_best_image_url(("small", "normal"))
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    embed.set_footer(text=_footer(card))
+    return embed
+
+
+def search_page_count(result: SearchResult, page_size: int = SEARCH_PAGE_SIZE) -> int:
+    return max(1, -(-len(result.data) // page_size))
+
+
+def search_embed(
+    query: str,
+    result: SearchResult,
+    *,
+    page: int = 0,
+    page_size: int = SEARCH_PAGE_SIZE,
+) -> discord.Embed:
+    """A numbered page of search matches with a link to every match on Scryfall."""
+    start = page * page_size
+    lines: list[str] = []
+    for number, card in enumerate(result.data[start : start + page_size], start + 1):
+        name = card.get_display_name()
+        entry = (
+            f"**{number}.** [{name}]({card.scryfall_uri})"
+            if card.scryfall_uri
+            else f"**{number}.** {name}"
+        )
+        details = [
+            part
+            for part in (card.get_mana_cost(), card.type_line, card.get_price_display())
+            if part
+        ]
+        if details:
+            entry += " · " + " · ".join(details)
+        lines.append(entry)
+    lines.extend(f"*{line}*" for line in _warning_lines(result.warnings))
+
+    embed = discord.Embed(
+        title=truncate(f"Search: {query}", TITLE_LIMIT),
+        url=search_url(query),
+        description=truncate("\n".join(lines), DESCRIPTION_LIMIT),
+        color=COLOR_MULTI,
+    )
+    shown = len(result.data)
+    end = min(start + page_size, shown)
+    footer = f"{start + 1}-{end} of {result.total_cards:,} matches"
+    pages = search_page_count(result, page_size)
+    if pages > 1:
+        footer += f" • Page {page + 1} of {pages}"
+    if result.total_cards > shown:
+        footer += " • Open the title for every match on Scryfall"
+    embed.set_footer(text=truncate(footer, FOOTER_LIMIT))
+    return embed
+
+
+def search_failure_text(query: str, error: Exception) -> str:
+    """Why a ``!search`` found nothing."""
+    if isinstance(error, errors.MTGError):
+        if error.error_type == errors.ErrorType.NOT_FOUND:
+            return f"No cards match {code(query)}."
+        if error.error_type == errors.ErrorType.VALIDATION:
+            return f"Scryfall couldn't understand {code(query)}: {error.message}"
+    return failure_text(Resolution(CardRequest(query), error=error))
 
 
 def failure_text(resolution: Resolution) -> str:
@@ -349,7 +474,7 @@ def help_embed(prefix: str) -> discord.Embed:
         value=(
             "`[[Lightning Bolt]]` • anywhere in a message\n"
             f"`{prefix}lightning bolt` • prefix lookup\n"
-            "`/card` • slash command with name autocomplete\n"
+            "`/card` • slash commands with name and set autocomplete\n"
             f"`{prefix}random` • random card (filters work: `{prefix}random t:dragon`, "
             "`[[random|MH3]]`)"
         ),
@@ -361,7 +486,16 @@ def help_embed(prefix: str) -> discord.Embed:
             f"`[[!name]]` image only • `[[$name]]` or `{prefix}price` prices\n"
             f"`[[?name]]` or `{prefix}rules` rulings • "
             f"`[[#name]]` or `{prefix}legal` legality\n"
-            f"`{prefix}art name` illustration only"
+            f"`{prefix}art name` illustration • `{prefix}text name` Oracle text\n"
+            "Buttons under a card show the rest privately; only you can delete it"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Search",
+        value=(
+            f"`{prefix}search t:goblin c:r` or `/search` • numbered matches with a "
+            "Scryfall link; ◀ ▶ page through them"
         ),
         inline=False,
     )

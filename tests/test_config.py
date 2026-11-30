@@ -126,3 +126,20 @@ def test_version_matches_pyproject() -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     expected = tomllib.loads(pyproject.read_text("utf-8"))["project"]["version"]
     assert mtg_card_bot.__version__ == expected
+
+
+def test_dev_guild_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MTG_DISCORD_TOKEN", "test-token")
+    monkeypatch.delenv("MTG_DEV_GUILD_ID", raising=False)
+    assert MTGConfig().dev_guild_id is None
+
+    monkeypatch.setenv("MTG_DEV_GUILD_ID", "123456789012345678")
+    assert MTGConfig().dev_guild_id == 123456789012345678
+
+    monkeypatch.setenv("MTG_DEV_GUILD_ID", "-5")
+    with pytest.raises(ValueError, match="MTG_DEV_GUILD_ID"):
+        MTGConfig().validate_config()
+
+    monkeypatch.setenv("MTG_DEV_GUILD_ID", "my-server")
+    with pytest.raises(ValueError, match="MTG_DEV_GUILD_ID"):
+        MTGConfig()

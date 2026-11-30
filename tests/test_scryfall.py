@@ -782,3 +782,78 @@ def test_disabled_cache_stores_nothing() -> None:
     cache = _TTLCache(max_entries=10, ttl=0)
     cache.set("a", 1)
     assert cache.get("a") is None
+
+
+async def test_pick_from_search_puts_the_random_pick_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        names = ["A", "B", "C"]
+        return httpx.Response(
+            200, json={"total_cards": 3, "data": [_card_json(n) for n in names]}
+        )
+
+    def second(cards: list[Card]) -> Card:
+        return cards[1]
+
+    monkeypatch.setattr("mtg_card_bot.scryfall.random.choice", second)
+    client = await _make_mock_client(handler)
+    try:
+        card, result = await client.pick_from_search("t:elf")
+    finally:
+        await client.close()
+
+    assert card.name == "B"
+    assert [c.name for c in result.data] == ["B", "A", "C"]
+
+
+async def test_sets_are_listed_and_cached() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"code": "mh3", "name": "Modern Horizons 3", "card_count": 303},
+                    "not a set",
+                ]
+            },
+        )
+
+    client = await _make_mock_client(handler)
+    try:
+        sets = await client.get_sets()
+        await client.get_sets()
+    finally:
+        await client.close()
+
+    assert calls == 1
+    assert [(s.code, s.name, s.card_count) for s in sets] == [
+        ("mh3", "Modern Horizons 3", 303)
+    ]
+
+
+def test_links_and_formats() -> None:
+    from mtg_card_bot.scryfall import FORMAT_NAMES, search_url
+
+    assert {"premodern", "predh", "standardbrawl", "alchemy"} <= set(FORMAT_NAMES)
+    assert (
+        search_url("t:goblin c:r") == "https://scryfall.com/search?q=t%3Agoblin+c%3Ar"
+    )
+    card = Card(
+        {
+            "object": "card",
+            "name": "Opt",
+            "purchase_uris": {"cardmarket": "https://mkm.example"},
+            "card_faces": [
+                {"name": "A", "image_uris": {"art_crop": "a.jpg"}},
+                {"name": "B", "image_uris": {"art_crop": "b.jpg"}},
+            ],
+        }
+    )
+    assert card.get_purchase_links() == [("Cardmarket", "https://mkm.example")]
+    assert card.get_related_links() == []
+    assert card.get_face_art_urls() == ["a.jpg", "b.jpg"]

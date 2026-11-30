@@ -272,7 +272,7 @@ returns and fit the embed-first, Scryfall-respectful design.
 
 ### Work
 
-- [ ] **Add interactive Discord UI buttons on card replies**
+- [x] **Add interactive Discord UI buttons on card replies**
       ([src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py),
       [src/mtg_card_bot/embeds.py](src/mtg_card_bot/embeds.py))
   - Attach a timed-out `discord.ui.View` (for example, 5-minute timeout so
@@ -282,7 +282,7 @@ returns and fit the embed-first, Scryfall-respectful design.
   - Add `Prev` / `Next` pagination buttons for ambiguous matches (e.g.,
     `[[bolt]]`) and search queries, paging through the already-fetched
     `SearchResult.data` with zero extra Scryfall API calls.
-- [ ] **Surface high-value metadata Scryfall already sends**
+- [x] **Surface high-value metadata Scryfall already sends**
       ([src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py),
       [src/mtg_card_bot/embeds.py](src/mtg_card_bot/embeds.py))
   - Parse `purchase_uris` (TCGplayer, Cardmarket, Cardhoarder) and
@@ -293,13 +293,15 @@ returns and fit the embed-first, Scryfall-respectful design.
   - Support back-face art links (or composed dual art) for double-faced cards in
     `art_embed`, and add an Oracle-text lookup mode (`!text` / `/text`, or via
     the card view button) for mobile readability and accessibility.
-- [ ] **Add a multi-result search command (`!search` / `/search`)**
+- [x] **Add a multi-result search command (`!search` / `/search`)**
       ([src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py),
       [src/mtg_card_bot/embeds.py](src/mtg_card_bot/embeds.py))
   - Return a numbered list (and optionally a composite grid of the top matches)
     with total match count and a direct Scryfall search URL for deckbuilding
     queries instead of returning only a single random card.
-- [ ] **Slash command parity, dev guild sync, and format list review**
+  - Decision: the list pages ten at a time through Scryfall's first page of
+    results (no composite grid), so a search costs one request.
+- [x] **Slash command parity, dev guild sync, and format list review**
       ([src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py),
       [src/mtg_card_bot/config.py](src/mtg_card_bot/config.py),
       [src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py),
@@ -316,11 +318,11 @@ returns and fit the embed-first, Scryfall-respectful design.
 
 ### Acceptance criteria
 
-- [ ] Every new command, button view, and config variable is covered by offline
+- [x] Every new command, button view, and config variable is covered by offline
       tests.
-- [ ] Interactive views clean up on timeout and never exceed Scryfall's rate
+- [x] Interactive views clean up on timeout and never exceed Scryfall's rate
       limits or trigger unnecessary extra API calls.
-- [ ] [README.md](README.md), [.env.example](.env.example), and
+- [x] [README.md](README.md), [.env.example](.env.example), and
       `embeds.help_embed` accurately document all new commands, options, and
       environment variables.
 

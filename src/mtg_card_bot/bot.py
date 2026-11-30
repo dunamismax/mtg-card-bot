@@ -12,23 +12,25 @@ from typing import Any, Protocol, cast
 import discord
 from discord import app_commands
 
-from . import config, embeds, logging
+from . import config, embeds, errors, logging
 from .grid import (
     GRID_FILENAME,
     compose_card_faces,
     compose_card_grid,
     make_image_client,
 )
-from .lookup import CardResolver, Resolution, comma_split_requests
+from .lookup import PRICE_ORDERS, CardResolver, Resolution, comma_split_requests
 from .query import (
     MAX_CARDS_PER_MESSAGE,
     CardRequest,
     LookupMode,
     extract_bracket_requests,
     parse_card_request,
+    parse_query,
     split_multi_query,
 )
-from .scryfall import Card, ScryfallClient
+from .scryfall import Card, CardSet, ScryfallClient
+from .views import CardView, SearchView
 
 DUPLICATE_WINDOW = 2.5
 EDIT_WINDOW = 10 * 60
@@ -50,8 +52,11 @@ COMMAND_MODES: dict[str, LookupMode] = {
     "art": LookupMode.ART,
     "image": LookupMode.IMAGE,
     "img": LookupMode.IMAGE,
+    "text": LookupMode.TEXT,
 }
 HELP_WORDS = frozenset({"help", "h", "?"})
+SEARCH_WORDS = frozenset({"search"})
+MAX_AUTOCOMPLETE_CHOICES = 25
 
 
 @dataclass(slots=True)
@@ -62,14 +67,17 @@ class MessagePlan:
     requests: list[CardRequest] = field(default_factory=list[CardRequest])
     truncated: bool = False
     usage_error: str | None = None
+    # A !search query: answered with a list of matches, not one card.
+    search: str | None = None
 
 
 @dataclass(slots=True)
 class Reply:
-    """Embeds and attachments to send back."""
+    """Embeds, attachments, and buttons to send back."""
 
     embeds: list[discord.Embed] = field(default_factory=list[discord.Embed])
     files: list[discord.File] = field(default_factory=list[discord.File])
+    view: CardView | SearchView | None = None
 
 
 class Responder(Protocol):
@@ -88,11 +96,15 @@ class MessageResponder:
         kwargs: dict[str, Any] = {"embeds": reply.embeds}
         if reply.files:
             kwargs["files"] = reply.files
+        if reply.view is not None:
+            kwargs["view"] = reply.view
         to_reference = getattr(self.message, "to_reference", None)
         if to_reference is not None:
             kwargs["reference"] = to_reference(fail_if_not_exists=False)
             kwargs["mention_author"] = False
-        await self.message.channel.send(**kwargs)
+        sent = await self.message.channel.send(**kwargs)
+        if reply.view is not None:
+            reply.view.message = sent
 
 
 class InteractionResponder:
@@ -105,7 +117,13 @@ class InteractionResponder:
         kwargs: dict[str, Any] = {"embeds": reply.embeds}
         if reply.files:
             kwargs["files"] = reply.files
-        await self.interaction.followup.send(**kwargs)
+        if reply.view is None:
+            await self.interaction.followup.send(**kwargs)
+            return
+        sent = await self.interaction.followup.send(
+            **kwargs, view=reply.view, wait=True
+        )
+        reply.view.message = sent
 
 
 class MTGCardBot(discord.Client):
@@ -146,12 +164,31 @@ class MTGCardBot(discord.Client):
             self._cleanup_duplicates_periodically()
         )
         if self.config.sync_commands:
-            try:
+            await self._sync_commands()
+        self.logger.info("MTG Card bot setup completed")
+
+    async def _sync_commands(self) -> None:
+        """Register slash commands globally, or instantly in one dev guild.
+
+        Global commands can take a while to reach every server; a guild sync
+        (``MTG_DEV_GUILD_ID``) applies at once, which suits a test server.
+        """
+        guild_id = self.config.dev_guild_id
+        try:
+            if guild_id is None:
                 synced = await self.tree.sync()
                 self.logger.info("Synced slash commands", count=len(synced))
-            except Exception as e:
-                self.logger.warning("Slash command sync failed", error=str(e))
-        self.logger.info("MTG Card bot setup completed")
+            else:
+                guild = discord.Object(id=guild_id)
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                self.logger.info(
+                    "Synced slash commands to dev guild",
+                    count=len(synced),
+                    guild_id=str(guild_id),
+                )
+        except Exception as e:
+            self.logger.warning("Slash command sync failed", error=str(e))
 
     async def on_ready(self) -> None:
         """Called when the bot is ready."""
@@ -228,6 +265,14 @@ class MTGCardBot(discord.Client):
 
         if command in HELP_WORDS and not args:
             return MessagePlan(help=True)
+
+        if command in SEARCH_WORDS:
+            if not args:
+                return MessagePlan(
+                    usage_error=f"Please provide a search, e.g. `{prefix}{command} "
+                    "t:goblin c:r`."
+                )
+            return MessagePlan(search=args)
 
         mode = COMMAND_MODES.get(command)
         # "!price of progress" is the card Price of Progress, not a price lookup
@@ -324,7 +369,7 @@ class MTGCardBot(discord.Client):
                 return
 
         plan = self._plan_message(after.content)
-        if plan is None or plan.help or plan.usage_error:
+        if plan is None or plan.help or plan.usage_error or plan.search is not None:
             return
         previous = self._plan_message(before.content)
         already: set[tuple[object, ...]] = (
@@ -354,6 +399,16 @@ class MTGCardBot(discord.Client):
             if plan.usage_error:
                 await responder.send(Reply([embeds.error_embed(plan.usage_error)]))
                 return
+            if plan.search is not None:
+                self.logger.info(
+                    "Searching cards", user_id=str(message.author.id), query=plan.search
+                )
+                async with _typing(message.channel):
+                    reply = await self.build_search_reply(
+                        plan.search, requester_id=message.author.id
+                    )
+                await responder.send(reply)
+                return
             self.logger.info(
                 "Looking up cards",
                 user_id=str(message.author.id),
@@ -361,12 +416,45 @@ class MTGCardBot(discord.Client):
                 queries=" ; ".join(f"{r.mode.value}:{r.label}" for r in plan.requests),
             )
             async with _typing(message.channel):
-                reply = await self.build_reply(plan.requests, truncated=plan.truncated)
+                reply = await self.build_reply(
+                    plan.requests,
+                    truncated=plan.truncated,
+                    requester_id=message.author.id,
+                )
             await responder.send(reply)
         except discord.HTTPException as e:
             self.logger.error("Failed to send reply", status=e.status, error=str(e))
 
     # -- slash commands --------------------------------------------------------
+
+    async def name_choices(self, current: str) -> list[app_commands.Choice[str]]:
+        """Card-name autocomplete, within Discord's limits and time budget."""
+        try:
+            names = await asyncio.wait_for(
+                self.scryfall_client.autocomplete(current), AUTOCOMPLETE_TIMEOUT
+            )
+        except Exception:
+            return []
+        return [
+            app_commands.Choice(name=name[:100], value=name[:100])
+            for name in names[:MAX_AUTOCOMPLETE_CHOICES]
+        ]
+
+    async def set_choices(self, current: str) -> list[app_commands.Choice[str]]:
+        """Set-code autocomplete from Scryfall's cached ``/sets`` list."""
+        try:
+            sets = await asyncio.wait_for(
+                self.scryfall_client.get_sets(), AUTOCOMPLETE_TIMEOUT
+            )
+        except Exception:
+            return []
+        return [
+            app_commands.Choice(
+                name=f"{card_set.name} ({card_set.code.upper()})"[:100],
+                value=card_set.code,
+            )
+            for card_set in rank_sets(sets, current)[:MAX_AUTOCOMPLETE_CHOICES]
+        ]
 
     def _register_app_commands(self) -> None:
         bot = self
@@ -374,47 +462,66 @@ class MTGCardBot(discord.Client):
         async def name_autocomplete(
             interaction: discord.Interaction, current: str
         ) -> list[app_commands.Choice[str]]:
-            try:
-                names = await asyncio.wait_for(
-                    bot.scryfall_client.autocomplete(current), AUTOCOMPLETE_TIMEOUT
-                )
-            except Exception:
-                return []
-            return [
-                app_commands.Choice(name=name[:100], value=name[:100])
-                for name in names[:25]
-            ]
+            return await bot.name_choices(current)
+
+        async def set_autocomplete(
+            interaction: discord.Interaction, current: str
+        ) -> list[app_commands.Choice[str]]:
+            return await bot.set_choices(current)
+
+        card_help = "Card name (typos are fine) or Scryfall syntax like `bolt e:2xm`"
+        set_help = "Optional set code for a specific printing, e.g. MH3"
+        number_help = "Optional collector number within the set, e.g. 270"
 
         def lookup_command(
             name: str, description: str, mode: LookupMode
         ) -> app_commands.Command[Any, ..., None]:
             @app_commands.command(name=name, description=description)
-            @app_commands.describe(
-                card="Card name (typos are fine) or Scryfall syntax like `bolt e:2xm`",
-                set_code="Optional set code for a specific printing, e.g. MH3",
-            )
+            @app_commands.describe(card=card_help, set_code=set_help)
             @app_commands.rename(set_code="set")
-            @app_commands.autocomplete(card=name_autocomplete)
+            @app_commands.autocomplete(
+                card=name_autocomplete, set_code=set_autocomplete
+            )
             async def command(
                 interaction: discord.Interaction,
                 card: str,
                 set_code: str | None = None,
             ) -> None:
-                set_value = set_code.strip().lower() if set_code else None
-                await bot._run_interaction(
-                    interaction, CardRequest(card.strip(), mode, set_value or None)
-                )
+                await bot._run_lookup(interaction, card, mode, set_code, None)
+
+            return cast("app_commands.Command[Any, ..., None]", command)
+
+        def printing_command(
+            name: str, description: str, mode: LookupMode
+        ) -> app_commands.Command[Any, ..., None]:
+            @app_commands.command(name=name, description=description)
+            @app_commands.describe(
+                card=card_help, set_code=set_help, number=number_help
+            )
+            @app_commands.rename(set_code="set")
+            @app_commands.autocomplete(
+                card=name_autocomplete, set_code=set_autocomplete
+            )
+            async def command(
+                interaction: discord.Interaction,
+                card: str,
+                set_code: str | None = None,
+                number: str | None = None,
+            ) -> None:
+                await bot._run_lookup(interaction, card, mode, set_code, number)
 
             return cast("app_commands.Command[Any, ..., None]", command)
 
         for command in (
-            lookup_command("card", "Look up a Magic card", LookupMode.CARD),
-            lookup_command("price", "Prices for a Magic card", LookupMode.PRICES),
+            printing_command("card", "Look up a Magic card", LookupMode.CARD),
+            printing_command("price", "Prices for a Magic card", LookupMode.PRICES),
+            printing_command("image", "Just the card image", LookupMode.IMAGE),
+            printing_command("art", "A card's illustration", LookupMode.ART),
             lookup_command("rules", "Official rulings for a card", LookupMode.RULINGS),
             lookup_command(
                 "legality", "Format legality for a card", LookupMode.LEGALITY
             ),
-            lookup_command("art", "A card's illustration", LookupMode.ART),
+            lookup_command("text", "A card's Oracle text", LookupMode.TEXT),
         ):
             self.tree.add_command(command)
 
@@ -429,25 +536,75 @@ class MTGCardBot(discord.Client):
                 interaction, CardRequest((query or "").strip(), random=True)
             )
 
+        @self.tree.command(name="search", description="List cards matching a search")
+        @app_commands.describe(
+            query="Scryfall search, e.g. `t:goblin c:r mv<=2 order:edhrec`"
+        )
+        async def search_command(interaction: discord.Interaction, query: str) -> None:
+            await bot._run_search(interaction, query)
+
         @self.tree.command(name="help", description="How to use the MTG Card Bot")
         async def help_command(interaction: discord.Interaction) -> None:
             await interaction.response.send_message(
                 embed=embeds.help_embed(bot.config.command_prefix), ephemeral=True
             )
 
+    async def _run_lookup(
+        self,
+        interaction: discord.Interaction,
+        card: str,
+        mode: LookupMode,
+        set_code: str | None,
+        number: str | None,
+    ) -> None:
+        set_value = (set_code or "").strip().lower() or None
+        number_value = (number or "").strip() or None
+        if number_value and not set_value:
+            await interaction.response.send_message(
+                "Pick a set to use a collector number, e.g. set `LEA`, number `270`.",
+                ephemeral=True,
+            )
+            return
+        await self._run_interaction(
+            interaction, CardRequest(card.strip(), mode, set_value, number_value)
+        )
+
+    async def _run_search(self, interaction: discord.Interaction, query: str) -> None:
+        query = query.strip()
+        if not query:
+            await interaction.response.send_message(
+                "Please provide a search.", ephemeral=True
+            )
+            return
+        if not self._allow_user(interaction.user.id):
+            await interaction.response.send_message(SLOW_DOWN_TEXT, ephemeral=True)
+            return
+        self.logger.info(
+            "Slash command search", user_id=str(interaction.user.id), query=query
+        )
+        await interaction.response.defer(thinking=True)
+        try:
+            reply = await self.build_search_reply(
+                query, requester_id=interaction.user.id
+            )
+        except Exception as e:
+            self.logger.error("Slash command search failed", error=str(e))
+            reply = Reply([embeds.error_embed("Sorry, something went wrong.")])
+        try:
+            await InteractionResponder(interaction).send(reply)
+        except discord.HTTPException as e:
+            self.logger.error("Failed to answer interaction", error=str(e))
+
     async def _run_interaction(
         self, interaction: discord.Interaction, request: CardRequest
     ) -> None:
-        if not request.query and not request.random:
+        if not request.query and not request.random and not request.collector_number:
             await interaction.response.send_message(
                 "Please provide a card name.", ephemeral=True
             )
             return
         if not self._allow_user(interaction.user.id):
-            await interaction.response.send_message(
-                "You're looking up cards very quickly. Try again in a few seconds.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(SLOW_DOWN_TEXT, ephemeral=True)
             return
         self.logger.info(
             "Slash command lookup",
@@ -457,7 +614,7 @@ class MTGCardBot(discord.Client):
         await interaction.response.defer(thinking=True)
         responder = InteractionResponder(interaction)
         try:
-            reply = await self.build_reply([request])
+            reply = await self.build_reply([request], requester_id=interaction.user.id)
         except Exception as e:
             self.logger.error("Slash command lookup failed", error=str(e))
             reply = Reply([embeds.error_embed("Sorry, something went wrong.")])
@@ -468,10 +625,43 @@ class MTGCardBot(discord.Client):
 
     # -- building replies ------------------------------------------------------
 
-    async def build_reply(
-        self, requests: list[CardRequest], *, truncated: bool = False
+    async def build_search_reply(
+        self, query: str, *, requester_id: int | None = None
     ) -> Reply:
-        """Resolve requests and turn them into embeds and attachments."""
+        """A numbered list of the cards matching a Scryfall search."""
+        parsed = parse_query(query)
+        if not parsed.search_text:
+            return Reply([embeds.error_embed("Please add something to search for.")])
+        unique = "prints" if parsed.order in PRICE_ORDERS else None
+        try:
+            result = await self.scryfall_client.search_cards(
+                parsed.search_text, parsed.order, parsed.direction, unique=unique
+            )
+        except errors.MTGError as e:
+            self.logger.info("Search failed", query=query, error=str(e))
+            return Reply([embeds.error_embed(embeds.search_failure_text(query, e))])
+        if not result.data:
+            return Reply([embeds.error_embed(f"No cards match {embeds.code(query)}.")])
+        view = (
+            SearchView(query, result, requester_id=requester_id)
+            if requester_id is not None
+            else None
+        )
+        return Reply([embeds.search_embed(query, result)], view=view)
+
+    async def build_reply(
+        self,
+        requests: list[CardRequest],
+        *,
+        truncated: bool = False,
+        requester_id: int | None = None,
+    ) -> Reply:
+        """Resolve requests and turn them into embeds, attachments and buttons.
+
+        A reply about exactly one card gets a :class:`CardView` when the
+        requester is known; card lookups that matched several cards can page
+        through them.
+        """
         resolutions = await self.resolver.resolve_many(requests)
 
         # "Ore Gorger,Skyfire Kirin" — a failed single lookup with commas is
@@ -511,6 +701,9 @@ class MTGCardBot(discord.Client):
             if not resolution.ok and id(resolution) not in reported:
                 reply.embeds.append(embeds.error_embed(embeds.failure_text(resolution)))
 
+        if requester_id is not None and len(resolutions) == 1 and resolutions[0].ok:
+            reply.view = self._card_view(resolutions[0], requester_id)
+
         notices: list[discord.Embed] = []
         if truncated:
             notices.append(
@@ -519,6 +712,20 @@ class MTGCardBot(discord.Client):
                 )
             )
         return fit_reply(reply, notices)
+
+    def _card_view(self, resolution: Resolution, requester_id: int) -> CardView:
+        card = resolution.card
+        assert card is not None
+        pages = resolution.alternatives
+        if resolution.request.mode is not LookupMode.CARD or not pages:
+            pages = [card]
+        return CardView(
+            pages,
+            requester_id=requester_id,
+            allow=self._allow_user,
+            rulings=lambda c: self.scryfall_client.get_card_rulings(c.id),
+            cheapest=self.resolver.cheapest_printing,
+        )
 
     async def _add_grid(
         self, reply: Reply, found: list[Resolution], failed: list[Resolution]
@@ -562,6 +769,10 @@ class MTGCardBot(discord.Client):
                 query=resolution.request.query,
                 image_url=image_url,
                 back_face_url=back_face,
+                warnings=resolution.warnings,
+                page=(0, len(resolution.alternatives))
+                if resolution.alternatives
+                else None,
             )
         )
 
@@ -571,7 +782,7 @@ class MTGCardBot(discord.Client):
         card = resolution.card
         assert card is not None
         mode = resolution.request.mode
-        note = resolution.note
+        note = embeds.with_warnings(resolution.note, resolution.warnings)
         try:
             if mode is LookupMode.IMAGE:
                 image_url, file, back_face = await self._card_visual(card, index)
@@ -594,6 +805,8 @@ class MTGCardBot(discord.Client):
                 reply.embeds.append(embeds.legality_embed(card, note=note))
             elif mode is LookupMode.ART:
                 reply.embeds.append(embeds.art_embed(card, note=note))
+            elif mode is LookupMode.TEXT:
+                reply.embeds.append(embeds.text_embed(card, note=note))
         except Exception as e:
             self.logger.warning(
                 "Lookup detail failed", mode=mode.value, card=card.name, error=str(e)
@@ -632,6 +845,27 @@ class MTGCardBot(discord.Client):
         }
 
 
+SLOW_DOWN_TEXT = "You're looking up cards very quickly. Try again in a few seconds."
+
+
+def rank_sets(sets: list[CardSet], current: str) -> list[CardSet]:
+    """Sets matching what the user typed: exact code, code prefix, then name.
+
+    Scryfall lists sets newest first, which is kept within each group.
+    """
+    typed = current.strip().casefold()
+    if not typed:
+        return sets
+    exact = [s for s in sets if s.code.casefold() == typed]
+    prefix = [s for s in sets if s.code.casefold().startswith(typed) and s not in exact]
+    named = [
+        s
+        for s in sets
+        if typed in s.name.casefold() and s not in exact and s not in prefix
+    ]
+    return exact + prefix + named
+
+
 def _embeds_fit(items: list[discord.Embed]) -> bool:
     return (
         len(items) <= MAX_EMBEDS_PER_MESSAGE
@@ -659,7 +893,7 @@ def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply
     """
     notices = list(notices or [])
     if _embeds_fit(reply.embeds + notices):
-        return Reply(reply.embeds + notices, reply.files)
+        return Reply(reply.embeds + notices, reply.files, reply.view)
 
     lines = [embed.description or "" for embed in notices]
 
@@ -680,7 +914,7 @@ def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply
     files = [
         file for file in reply.files if f"attachment://{file.filename}" in referenced
     ]
-    return Reply([*kept, notice], files)
+    return Reply([*kept, notice], files, reply.view)
 
 
 @asynccontextmanager

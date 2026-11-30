@@ -105,6 +105,8 @@ class MTGConfig:
         # Scryfall refreshes card data and prices once a day.
         self.cache_ttl = get_float("MTG_CACHE_TTL", 6 * 60 * 60)
         self.sync_commands = get_bool("MTG_SYNC_COMMANDS", True)
+        # Sync slash commands to this one server instantly (for testing).
+        self.dev_guild_id: int | None = get_int("MTG_DEV_GUILD_ID", 0) or None
 
     def validate_config(self) -> None:
         """Validate the configuration after loading."""
@@ -119,6 +121,9 @@ class MTGConfig:
 
         if self.cache_ttl < 0:
             raise ValueError("MTG_CACHE_TTL must be zero or positive")
+
+        if self.dev_guild_id is not None and self.dev_guild_id < 0:
+            raise ValueError("MTG_DEV_GUILD_ID must be a Discord server ID")
 
         valid_levels = {"debug", "info", "warn", "warning", "error"}
         if self.log_level not in valid_levels:

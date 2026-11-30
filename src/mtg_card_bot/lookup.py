@@ -33,6 +33,8 @@ RESOLVE_TIMEOUT = 30.0
 # Sorting by price should consider every printing, not one per card.
 PRICE_ORDERS = frozenset({"usd", "eur", "tix"})
 MAX_SUGGESTIONS = 5
+# Matches kept from a search so a reply can page through them for free.
+MAX_PAGES = 25
 
 
 @dataclass(slots=True)
@@ -44,6 +46,10 @@ class Resolution:
     note: str | None = None
     error: Exception | None = None
     suggestions: list[str] = field(default_factory=list[str])
+    # Other matches from the same search (the card first), for paging.
+    alternatives: list[Card] = field(default_factory=list[Card])
+    # Scryfall's notes about ignored or mistyped search terms.
+    warnings: list[str] = field(default_factory=list[str])
 
     @property
     def ok(self) -> bool:
@@ -55,6 +61,21 @@ class Resolution:
             isinstance(self.error, errors.MTGError)
             and self.error.error_type == errors.ErrorType.NOT_FOUND
         )
+
+
+@dataclass(slots=True)
+class Match:
+    """A resolved card and what else the lookup learned on the way."""
+
+    card: Card
+    note: str | None = None
+    alternatives: list[Card] = field(default_factory=list[Card])
+    warnings: list[str] = field(default_factory=list[str])
+
+
+def _pages(result: SearchResult) -> list[Card]:
+    cards = result.data[:MAX_PAGES]
+    return cards if len(cards) > 1 else []
 
 
 def _code(text: str) -> str:
@@ -79,7 +100,7 @@ class CardResolver:
     async def resolve(self, request: CardRequest) -> Resolution:
         """Resolve one request; failures are returned, never raised."""
         try:
-            card, note = await asyncio.wait_for(
+            match = await asyncio.wait_for(
                 self.resolve_card(request), timeout=RESOLVE_TIMEOUT
             )
         except TimeoutError as e:
@@ -89,14 +110,20 @@ class CardResolver:
             return Resolution(
                 request, error=e, suggestions=list(getattr(e, "suggestions", []))
             )
-        if not card.is_valid_card():
+        if not match.card.is_valid_card():
             return Resolution(
                 request,
                 error=errors.create_error(
                     errors.ErrorType.NOT_FOUND, "No card found for query"
                 ),
             )
-        return Resolution(request, card, note)
+        return Resolution(
+            request,
+            match.card,
+            match.note,
+            alternatives=match.alternatives,
+            warnings=match.warnings,
+        )
 
     async def resolve_many(self, requests: list[CardRequest]) -> list[Resolution]:
         """Resolve several requests, batching exact names into one API call."""
@@ -128,28 +155,27 @@ class CardResolver:
 
         return list(await asyncio.gather(*(resolve_one(r) for r in requests)))
 
-    async def resolve_card(self, request: CardRequest) -> tuple[Card, str | None]:
+    async def resolve_card(self, request: CardRequest) -> Match:
         """Resolve one request, raising MTGError when nothing matches."""
         if request.random:
             query = request.query
             if request.set_code:
                 query = f"{query} e:{request.set_code}".strip()
-            return await self.client.get_random_card(query), None
+            return Match(await self.client.get_random_card(query))
         if request.set_code and request.collector_number:
-            return (
+            return Match(
                 await self.client.get_card_by_set_number(
                     request.set_code, request.collector_number
-                ),
-                None,
+                )
             )
         parsed = request.parsed
         if parsed.has_filters:
             return await self._resolve_filtered(parsed, request.set_code)
-        return await self.resolve_name(parsed.name, request.set_code)
+        return await self.resolve_name_match(parsed.name, request.set_code)
 
     async def _resolve_filtered(
         self, parsed: ParsedQuery, set_code: str | None
-    ) -> tuple[Card, str | None]:
+    ) -> Match:
         filter_text = parsed.filter_text
         query = parsed.search_text
         if set_code:
@@ -157,10 +183,10 @@ class CardResolver:
             query = f"{query} e:{set_code}".strip()
         unique = "prints" if parsed.order in PRICE_ORDERS else None
         try:
-            card = await self.client.search_card_first(
+            card, result = await self.client.pick_from_search(
                 query, parsed.order, parsed.direction, unique=unique
             )
-            return card, None
+            return Match(card, None, _pages(result), result.warnings)
         except errors.MTGError as e:
             name = _plain_name(parsed.name)
             if not _is_not_found(e) or len(name) < 2:
@@ -169,33 +195,39 @@ class CardResolver:
         # The name words probably have a typo: find the card, then re-apply
         # the filters and ordering to that exact card so the requested printing
         # (or the most expensive one, for order:usd) still wins.
-        card, _ = await self.resolve_name(name, None)
+        card = (await self.resolve_name_match(name, None)).card
         note = f"Closest match for {_code(name)}"
         if not filter_text and not parsed.order:
-            return card, note
+            return Match(card, note)
         exact = f"oracleid:{card.oracle_id}" if card.oracle_id else f'!"{card.name}"'
         try:
-            filtered = await self.client.search_card_first(
+            filtered, result = await self.client.pick_from_search(
                 f"{exact} {filter_text}".strip(),
                 parsed.order,
                 parsed.direction,
                 unique=unique,
             )
-            return filtered, note
+            return Match(filtered, note, _pages(result), result.warnings)
         except errors.MTGError as e:
             if not _is_not_found(e):
                 raise
         if not filter_text:
-            return card, note
-        return card, (
+            return Match(card, note)
+        return Match(
+            card,
             f"No printing of {card.get_display_name()} matches "
-            f"{_code(filter_text)} — showing the default printing"
+            f"{_code(filter_text)} — showing the default printing",
         )
 
     async def resolve_name(
         self, name: str, set_code: str | None = None
     ) -> tuple[Card, str | None]:
         """Resolve a card name through the fuzzy → search → suggestion chain."""
+        match = await self.resolve_name_match(name, set_code)
+        return match.card, match.note
+
+    async def resolve_name_match(self, name: str, set_code: str | None = None) -> Match:
+        """:meth:`resolve_name`, also returning the matches a search found."""
         name = _plain_name(name)
         if not name:
             raise errors.create_error(
@@ -209,8 +241,8 @@ class CardResolver:
             ambiguous = is_ambiguous_error(e)
         else:
             if card.layout in NON_GAME_LAYOUTS:
-                return await self._prefer_real_card(name, card), None
-            return card, None
+                return Match(await self._prefer_real_card(name, card))
+            return Match(card)
 
         missing_set = ""
         if set_code:
@@ -224,9 +256,10 @@ class CardResolver:
             else:
                 if card.layout in NON_GAME_LAYOUTS:
                     card = await self._prefer_real_card(name, card)
-                return card, (
+                return Match(
+                    card,
                     f"No {set_code.upper()} printing of {card.get_display_name()} "
-                    "— showing the default printing"
+                    "— showing the default printing",
                 )
 
         words = name.split()
@@ -250,11 +283,15 @@ class CardResolver:
                 note = f"Closest match for {_code(name)}"
             if others:
                 note += ". Also: " + ", ".join(others[:MAX_SUGGESTIONS])
-            return card, missing_set + note
+            return Match(card, missing_set + note, _pages(result))
 
         best = await self._longest_matching_prefix(words)
         if best is not None:
-            return best.data[0], f"{missing_set}Closest match for {_code(name)}"
+            return Match(
+                best.data[0],
+                f"{missing_set}Closest match for {_code(name)}",
+                _pages(best),
+            )
 
         suggestions = await self.suggest(name)
         raise errors.create_error(

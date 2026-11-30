@@ -59,16 +59,17 @@ class FakeClient:
         result.data = cards
         return result
 
-    async def search_card_first(
+    async def pick_from_search(
         self,
         query: str,
         order: str | None = None,
         direction: str | None = None,
         *,
         unique: str | None = None,
-    ) -> Card:
+    ) -> tuple[Card, SearchResult]:
         self.calls.append(("unique", unique or ""))
-        return (await self.search_cards(query, order, direction)).data[0]
+        result = await self.search_cards(query, order, direction)
+        return result.data[0], result
 
     async def autocomplete(self, partial: str) -> list[str]:
         self.calls.append(("autocomplete", partial))
@@ -480,3 +481,47 @@ async def test_suggestions_and_cheapest_printing_degrade_gracefully() -> None:
         await resolver_for(FakeClient()).cheapest_printing(card("Opt", oracle_id="o"))
         is None
     )
+
+
+async def test_ambiguous_names_keep_the_other_matches_for_paging() -> None:
+    matches = [card("Lightning Bolt"), card("Boltwave"), card("Bolt Bend")]
+    client = FakeClient(
+        fuzzy={"bolt": not_found(ambiguous=True)},
+        searches={'name:"bolt"': matches},
+    )
+
+    resolution = await resolver_for(client).resolve(CardRequest("bolt"))
+
+    assert resolution.alternatives == matches
+
+
+async def test_exact_matches_have_nothing_to_page() -> None:
+    client = FakeClient(fuzzy={"opt": card("Opt")})
+
+    resolution = await resolver_for(client).resolve(CardRequest("opt"))
+
+    assert resolution.alternatives == []
+
+
+async def test_filtered_searches_carry_scryfall_warnings() -> None:
+    goblins = [card("Goblin Guide"), card("Goblin King")]
+
+    class WarningClient(FakeClient):
+        async def search_cards(
+            self,
+            query: str,
+            order: str | None = None,
+            direction: str | None = None,
+            page: int | None = None,
+            unique: str | None = None,
+        ) -> SearchResult:
+            result = await super().search_cards(query, order, direction, page, unique)
+            result.warnings = ["Unknown keyword “foo” was ignored."]
+            return result
+
+    client = WarningClient(searches={"t:goblin foo:bar": goblins})
+
+    resolution = await resolver_for(client).resolve(CardRequest("t:goblin foo:bar"))
+
+    assert resolution.warnings == ["Unknown keyword “foo” was ignored."]
+    assert resolution.alternatives == goblins

@@ -143,6 +143,7 @@ class LookupMode(StrEnum):
     RULINGS = "rulings"
     LEGALITY = "legality"
     ART = "art"
+    TEXT = "text"
 
 
 BRACKET_MODIFIERS = {

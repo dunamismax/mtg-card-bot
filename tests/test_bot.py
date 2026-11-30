@@ -547,7 +547,18 @@ async def test_close_shuts_the_image_client(
 
 def test_slash_commands_are_registered(bot: MTGCardBot) -> None:
     names = {command.name for command in bot.tree.get_commands()}
-    assert names == {"card", "price", "rules", "legality", "art", "random", "help"}
+    assert names == {
+        "card",
+        "price",
+        "rules",
+        "legality",
+        "art",
+        "image",
+        "text",
+        "random",
+        "search",
+        "help",
+    }
 
 
 # -- Discord message limits ---------------------------------------------------
@@ -693,7 +704,10 @@ def record_requests(
     seen: list[CardRequest] = []
 
     async def build_reply(
-        requests: list[CardRequest], *, truncated: bool = False
+        requests: list[CardRequest],
+        *,
+        truncated: bool = False,
+        requester_id: int | None = None,
     ) -> Reply:
         seen.extend(requests)
         return Reply([embed_builders.card_embed(card or make_card())])
@@ -718,7 +732,7 @@ async def test_lookup_slash_commands_defer_then_follow_up(
     seen = record_requests(bot, monkeypatch)
     interaction = FakeInteraction()
 
-    await slash(bot, name).callback(interaction, "  Lightning Bolt ", " LEA ")
+    await slash(bot, name).callback(interaction, "  Lightning Bolt ", set_code=" LEA ")
 
     assert seen == [CardRequest("Lightning Bolt", mode, "lea")]
     assert interaction.response.deferred == [{"thinking": True}]
@@ -1052,3 +1066,299 @@ async def test_responders_skip_empty_replies_and_attach_files() -> None:
         Reply([discord.Embed(title="x")], [file])
     )
     assert interaction.followup.sent[0]["files"] == [file]
+
+
+# -- buttons, search and Phase 4 commands ---------------------------------------
+
+
+class RecordingChannel(FakeChannel):
+    """Returns a sent-message object, as discord.py does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.returned: list[object] = []
+
+    async def send(self, **kwargs: Any) -> Any:
+        await super().send(**kwargs)
+        sent = object()
+        self.returned.append(sent)
+        return sent
+
+
+async def test_single_card_reply_gets_buttons_and_pages(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mtg_card_bot.views import CardView
+
+    bolt, boltwave = make_card(), make_card(name="Boltwave", id="boltwave")
+
+    async def resolve_many(requests: list[CardRequest]) -> list[Resolution]:
+        return [
+            Resolution(
+                requests[0],
+                bolt,
+                "`bolt` matches 2 cards",
+                alternatives=[bolt, boltwave],
+                warnings=["Unknown keyword “foo” was ignored."],
+            )
+        ]
+
+    monkeypatch.setattr(bot.resolver, "resolve_many", resolve_many)
+    channel = RecordingChannel()
+
+    message = await send(bot, "!bolt foo:bar", channel=channel)
+
+    sent = message.channel.sent_messages[0]
+    view = sent["view"]
+    assert isinstance(view, CardView)
+    assert view.cards == [bolt, boltwave]
+    assert view.requester_id == 1
+    assert view.message is channel.returned[0]
+    description = sent["embeds"][0].description or ""
+    assert "Match 1 of 2" in description
+    assert "⚠️ Scryfall: Unknown keyword" in description
+
+
+async def test_mode_replies_get_buttons_without_paging(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
+    monkeypatch.setattr(bot.resolver, "cheapest_printing", AsyncMock(return_value=None))
+
+    message = await send(bot, "[[$bolt]]")
+
+    view = message.channel.sent_messages[0]["view"]
+    assert len(view.cards) == 1
+
+
+async def test_multi_card_replies_have_no_buttons(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card(), "opt": make_card(name="Opt")})
+    monkeypatch.setattr(
+        "mtg_card_bot.bot.compose_card_grid",
+        AsyncMock(return_value=io.BytesIO(b"jpeg")),
+    )
+
+    message = await send(bot, "[[bolt]] [[opt]]")
+
+    assert "view" not in message.channel.sent_messages[0]
+
+
+async def test_text_mode_shows_oracle_text(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
+
+    message = await send(bot, "!text bolt")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert embed.description == (
+        "**Mana Cost:** {R}\n*Instant*\nLightning Bolt deals 3 damage to any target."
+    )
+
+
+def test_search_command_is_planned(bot: MTGCardBot) -> None:
+    plan = bot._plan_message("!search t:goblin c:r")
+    usage = bot._plan_message("!search")
+
+    assert plan is not None and plan.search == "t:goblin c:r"
+    assert usage is not None and "provide a search" in (usage.usage_error or "")
+
+
+def _search_payload(count: int, **extra: Any) -> Any:
+    from mtg_card_bot.scryfall import SearchResult
+
+    result = SearchResult({"total_cards": count, **extra})
+    result.data = [make_card(name=f"Goblin {i}", id=f"g{i}") for i in range(count)]
+    return result
+
+
+async def test_search_lists_matches_with_a_scryfall_link(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mtg_card_bot.views import SearchView
+
+    search = AsyncMock(return_value=_search_payload(12))
+    monkeypatch.setattr(bot.scryfall_client, "search_cards", search)
+
+    message = await send(bot, "!search t:goblin order:usd")
+
+    search.assert_awaited_once_with("t:goblin", "usd", None, unique="prints")
+    sent = message.channel.sent_messages[0]
+    embed = sent["embeds"][0]
+    assert embed.title == "Search: t:goblin order:usd"
+    assert embed.url == "https://scryfall.com/search?q=t%3Agoblin+order%3Ausd"
+    assert (embed.description or "").startswith("**1.** [Goblin 0]")
+    assert isinstance(sent["view"], SearchView)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (create_error(ErrorType.NOT_FOUND, "none"), "No cards match `t:nothing`."),
+        (
+            create_error(ErrorType.VALIDATION, "bad syntax"),
+            "Scryfall couldn't understand `t:nothing`: bad syntax",
+        ),
+        (create_error(ErrorType.NETWORK, "down"), "Could not reach Scryfall"),
+    ],
+)
+async def test_search_failures_are_explained(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
+) -> None:
+    monkeypatch.setattr(
+        bot.scryfall_client, "search_cards", AsyncMock(side_effect=error)
+    )
+
+    reply = await bot.build_search_reply("t:nothing")
+
+    assert (reply.embeds[0].description or "").startswith(expected)
+    assert reply.view is None
+
+
+async def test_search_needs_terms_beyond_ordering(bot: MTGCardBot) -> None:
+    reply = await bot.build_search_reply("order:usd")
+    assert reply.embeds[0].description == "Please add something to search for."
+
+
+async def test_edits_do_not_rerun_searches(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = AsyncMock(return_value=_search_payload(1))
+    monkeypatch.setattr(bot.scryfall_client, "search_cards", search)
+
+    await bot.on_message_edit(
+        cast(Any, FakeMessage("!search t:elf")), cast(Any, FakeMessage("!search t:orc"))
+    )
+
+    search.assert_not_awaited()
+
+
+async def test_search_slash_command(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        bot.scryfall_client, "search_cards", AsyncMock(return_value=_search_payload(3))
+    )
+    sent_messages: list[Any] = []
+
+    class WaitingFollowup(FakeFollowup):
+        async def send(self, **kwargs: Any) -> Any:
+            await super().send(**kwargs)
+            sent_messages.append(object())
+            return sent_messages[-1]
+
+    interaction = FakeInteraction()
+    interaction.followup = WaitingFollowup()
+    empty = FakeInteraction()
+
+    await slash(bot, "search").callback(interaction, "t:goblin")
+    await slash(bot, "search").callback(empty, "  ")
+
+    sent = interaction.followup.sent[0]
+    assert sent["wait"] is True
+    assert sent["view"].message is sent_messages[0]
+    assert sent["embeds"][0].title == "Search: t:goblin"
+    assert empty.response.messages[0]["content"] == "Please provide a search."
+
+
+async def test_search_slash_command_limits_and_recovers(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bot, "build_search_reply", AsyncMock(side_effect=KeyError()))
+    bot.config.command_burst = 1
+    first, second = FakeInteraction(), FakeInteraction()
+
+    await slash(bot, "search").callback(first, "t:goblin")
+    await slash(bot, "search").callback(second, "t:goblin")
+
+    assert first.followup.sent[0]["embeds"][0].description == (
+        "Sorry, something went wrong."
+    )
+    assert "very quickly" in second.response.messages[0]["content"]
+
+
+async def test_collector_number_needs_a_set(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = record_requests(bot, monkeypatch)
+    lonely, numbered = FakeInteraction(), FakeInteraction(user_id=2)
+
+    await slash(bot, "card").callback(lonely, "Sol Ring", number="270")
+    await slash(bot, "image").callback(numbered, "", set_code="PLST", number=" ULG-73 ")
+
+    assert "Pick a set" in lonely.response.messages[0]["content"]
+    assert seen == [
+        CardRequest("", LookupMode.IMAGE, "plst", collector_number="ULG-73")
+    ]
+
+
+@pytest.mark.parametrize("name", ["card", "price", "image", "art"])
+def test_printing_commands_offer_set_and_number(bot: MTGCardBot, name: str) -> None:
+    params = {param.display_name: param for param in slash(bot, name).parameters}
+
+    assert set(params) == {"card", "set", "number"}
+    assert params["set"].autocomplete
+    assert not params["number"].required
+
+
+async def test_set_autocomplete_ranks_codes_then_names(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mtg_card_bot.scryfall import CardSet
+
+    sets = [
+        CardSet({"code": "mh3", "name": "Modern Horizons 3"}),
+        CardSet({"code": "m3c", "name": "Modern Horizons 3 Commander"}),
+        CardSet({"code": "lea", "name": "Limited Edition Alpha"}),
+        CardSet({"code": "m10", "name": "Magic 2010"}),
+    ]
+    monkeypatch.setattr(bot.scryfall_client, "get_sets", AsyncMock(return_value=sets))
+    complete = slash(bot, "card")._params["set_code"].autocomplete
+
+    by_code = await complete(FakeInteraction(), "m")
+    by_name = await complete(FakeInteraction(), "alpha")
+    everything = await complete(FakeInteraction(), "")
+
+    # Code matches come first; "Limited Edition Alpha" matches by name.
+    assert [choice.value for choice in by_code] == ["mh3", "m3c", "m10", "lea"]
+    assert [choice.name for choice in by_name] == ["Limited Edition Alpha (LEA)"]
+    assert len(everything) == 4
+
+    monkeypatch.setattr(
+        bot.scryfall_client, "get_sets", AsyncMock(side_effect=RuntimeError("down"))
+    )
+    assert await complete(FakeInteraction(), "m") == []
+
+
+def test_exact_set_codes_rank_first() -> None:
+    from mtg_card_bot.bot import rank_sets
+    from mtg_card_bot.scryfall import CardSet
+
+    sets = [
+        CardSet({"code": "m3c", "name": "M3 Commander"}),
+        CardSet({"code": "m3", "name": "Thing"}),
+    ]
+
+    assert [s.code for s in rank_sets(sets, "M3")] == ["m3", "m3c"]
+
+
+async def test_dev_guild_sync_is_immediate(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = AsyncMock(return_value=["card"])
+    copied: list[Any] = []
+    monkeypatch.setattr(bot.tree, "sync", sync)
+
+    def copy_global_to(*, guild: discord.abc.Snowflake) -> None:
+        copied.append(guild)
+
+    monkeypatch.setattr(bot.tree, "copy_global_to", copy_global_to)
+    bot.config.dev_guild_id = 1234
+
+    await bot._sync_commands()
+
+    assert [guild.id for guild in copied] == [1234]
+    assert sync.await_args is not None
+    assert sync.await_args.kwargs["guild"].id == 1234
