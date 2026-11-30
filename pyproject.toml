@@ -53,6 +53,7 @@ packages = ["src/mtg_card_bot"]
 [tool.hatch.build.targets.sdist]
 include = [
     ".env.example",
+    "CHANGELOG.md",
     "CONTRIBUTING.md",
     "LICENSE",
     "README.md",

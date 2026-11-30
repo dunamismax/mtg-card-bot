@@ -87,6 +87,23 @@ separately through the installed client with a normal card-name request.
 Use a live Discord lookup only with an approved test identity in a documented
 private bot-test channel.
 
+## Prune old releases
+
+Each release keeps its own copied `.venv`, so `/opt/mtg-card-bot/releases/`
+grows with every deployment. After a successful activation, keep the newest
+few releases and remove the rest:
+
+```sh
+sudo mtg-card-bot-release prune 3
+```
+
+`prune KEEP` takes the deployment lock and the prepare lock, keeps the newest
+`KEEP` releases by preparation time and always keeps the one `current` points
+to, whatever its age. It refuses a `current` that is not a release link and
+leaves anything in `releases/` that is not a full commit SHA alone. It never
+touches the copied Python under `/opt/mtg-card-bot/python`. Install the helper
+from the reviewed revision first if it predates `prune`.
+
 ## If a release fails
 
 There is no rollback procedure (owner decision, 2026-11-21). If an activated
@@ -110,3 +127,18 @@ sudo /usr/local/sbin/with-deploy-lock ln -s "releases/$revision" /opt/mtg-card-b
 sudo systemctl daemon-reload
 sudo mtg-card-bot-release activate "$revision" "$revision"
 ```
+
+## Maintenance notes
+
+- CI runs Ruff, Pyright and pytest with `uv sync --frozen`, scans the locked
+  runtime dependencies for advisories, and also runs weekly. uv lock and
+  GitHub Action updates are reviewed and made directly on `main`; no CI job
+  deploys anything.
+- Check a change in a clean source export with a fresh virtual environment:
+  old ignored packages at the checkout root can shadow `src` and skew
+  coverage. `prepare` does exactly this.
+- Inspect `systemctl show mtg-card-bot` and the unit's drop-ins before
+  changing the service.
+- Host resources and encrypted backups belong to the ubuntu-vm-backup
+  runbook.
+- Never use the live token in CI or in synthetic tests.

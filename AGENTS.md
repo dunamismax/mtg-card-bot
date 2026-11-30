@@ -44,6 +44,9 @@ itself: a push never changes the running bot.
 - Every Scryfall request goes through `ScryfallClient` in
   `src/mtg_card_bot/scryfall.py`, so requests stay spaced, cached and inside
   [Scryfall's rate limits](https://scryfall.com/docs/api/rate-limits).
+- Buttons (`src/mtg_card_bot/views.py`) page through data a lookup already
+  fetched. A button that needs Scryfall counts against the user's lookup rate
+  limit, and every view has a timeout.
 - Tests stay offline. Use mocks and the fakes in `tests/`, never a live
   Discord or Scryfall call.
 - Packaging and tool configuration live in `pyproject.toml`. Dependencies are
@@ -79,8 +82,10 @@ Keep the docs true in the same commit as the change.
 
 - [README.md](README.md): what the bot does, configuration, usage and layout.
 - [CONTRIBUTING.md](CONTRIBUTING.md): setup, quality gates and conventions.
-- [deploy/README.md](deploy/README.md): the VM runbook for releases and the
-  systemd unit.
+- [deploy/README.md](deploy/README.md): the VM runbook for releases, pruning
+  and the systemd unit.
+- [CHANGELOG.md](CHANGELOG.md): user-visible changes, under **Unreleased**
+  until the owner tags a release.
 
 When a module or a test file is added, renamed or removed, update the layout
 in both README.md and CONTRIBUTING.md.

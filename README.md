@@ -161,6 +161,7 @@ The same four quality gates run in CI. The test suite uses mocks and fake Discor
 
 ```text
 src/mtg_card_bot/
+  __init__.py   - package version, read from pyproject.toml
   __main__.py   - package entrypoint
   bot.py        - Discord client, message routing, slash commands
   config.py     - environment loading and config validation
@@ -177,7 +178,8 @@ tests/
   test_*.py     - focused tests per module, all offline
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and repo conventions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and repo conventions,
+and [CHANGELOG.md](CHANGELOG.md) for what changed between releases.
 
 ## Deployment Notes
 
@@ -188,17 +190,3 @@ copy the repo, run `uv sync --locked`, and start the package entrypoint.
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-## Production verification and maintenance
-
-CI retains Ruff, Pyright and pytest and now uses `uv sync --frozen`, locked
-advisory scanning and weekly verification. uv lock and GitHub Action updates
-are reviewed and made directly on `main`; no CI job deploys them. Runtime dependencies and the
-supported Python version remain unchanged. Test in a clean source export with a
-fresh venv: historical ignored packages at the checkout root can shadow src and
-invalidate coverage. The production service runs as a dedicated user under
-[deploy/mtg-card-bot.service](deploy/mtg-card-bot.service) and loads its token
-through systemd from a root-only file outside this repository
-(`/etc/web-apps/mtg_card_bot/app.env`); inspect `systemctl show` and the
-drop-ins before making service changes. Host resource and encrypted-backup procedures are
-owned by ubuntu-vm-backup. Never use the live token in CI or synthetic tests.

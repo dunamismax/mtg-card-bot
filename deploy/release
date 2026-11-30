@@ -45,7 +45,8 @@ prepare() {
     exec 8>/run/lock/mtg-card-bot-prepare.lock
     flock -x 8
     if [[ -e $release ]]; then
-        [[ $(cat "$release/.revision") == "$revision" ]] || die "Invalid release: $release"
+        [[ -r $release/.revision && $(<"$release/.revision") == "$revision" ]] ||
+            die "Invalid release: $release"
         check_import "$release"
         printf 'Already prepared %s\n' "$revision"
         return
@@ -112,7 +113,8 @@ CONF
 check_selection() {
     local revision=$1
     is_revision "$revision" || die "Invalid release: $revision"
-    [[ $(cat "$base/releases/$revision/.revision") == "$revision" ]] ||
+    [[ -r $base/releases/$revision/.revision &&
+        $(<"$base/releases/$revision/.revision") == "$revision" ]] ||
         die "Prepare $revision before activation."
     check_import "$base/releases/$revision" || die "Cannot import release $revision."
 }
@@ -211,6 +213,52 @@ activate() {
     )
 }
 
+# Keep the newest KEEP releases and the active one, whatever its age; remove
+# the rest. Runs under the deployment lock and the prepare lock, so it never
+# races an activation or a preparation.
+prune() {
+    local keep=$1 current=none link revision kept=0 removed=0
+    [[ $keep =~ ^[1-9][0-9]*$ ]] || die "Keep at least one release: prune COUNT"
+    if [[ -L $base/current ]]; then
+        link=$(readlink "$base/current")
+        current=${link#releases/}
+        is_revision "$current" && [[ $link == "releases/$current" ]] ||
+            die "Unexpected current link: $link"
+    elif [[ -e $base/current ]]; then
+        die "$base/current is not a release link."
+    fi
+    [[ -d $base/releases ]] || { printf 'No releases to prune.\n'; return; }
+
+    exec 8>/run/lock/mtg-card-bot-prepare.lock
+    flock -x 8
+    # Newest first by preparation time (the release directory's mtime).
+    while IFS= read -r revision; do
+        if ! is_revision "$revision" || [[ -L $base/releases/$revision ]]; then
+            printf 'Leaving unexpected entry %s\n' "$base/releases/$revision" >&2
+            continue
+        fi
+        if [[ $revision == "$current" ]]; then
+            printf 'Keeping %s (active)\n' "$revision"
+            kept=$((kept + 1))
+        elif ((kept < keep)); then
+            printf 'Keeping %s\n' "$revision"
+            kept=$((kept + 1))
+        else
+            rm -rf -- "${base:?}/releases/$revision"
+            printf 'Removed %s\n' "$revision"
+            removed=$((removed + 1))
+        fi
+    done < <(find "$base/releases" -mindepth 1 -maxdepth 1 -printf '%T@ %f\n' |
+        sort -rn | cut -d' ' -f2-)
+    printf 'Kept %d release(s), removed %d.\n' "$kept" "$removed"
+}
+
+run_locked() {
+    if [[ $(readlink "/proc/$$/fd/9" 2>/dev/null || true) != "$lock" ]]; then
+        exec /usr/local/sbin/with-deploy-lock "$(realpath -- "$0")" "$@"
+    fi
+}
+
 [[ $EUID == 0 ]] || die "Run as root."
 case "${1:-}" in
     prepare)
@@ -219,10 +267,13 @@ case "${1:-}" in
         ;;
     activate)
         [[ $# == 3 ]] || die "Usage: $0 activate FULL_SHA EXPECTED_SHA|none"
-        if [[ $(readlink "/proc/$$/fd/9" 2>/dev/null || true) != "$lock" ]]; then
-            exec /usr/local/sbin/with-deploy-lock "$(realpath -- "$0")" "$@"
-        fi
+        run_locked "$@"
         activate "$2" "$3"
         ;;
-    *) die "Usage: $0 {prepare FULL_SHA | activate RELEASE EXPECTED_CURRENT}" ;;
+    prune)
+        [[ $# == 2 ]] || die "Usage: $0 prune KEEP_COUNT"
+        run_locked "$@"
+        prune "$2"
+        ;;
+    *) die "Usage: $0 {prepare FULL_SHA | activate RELEASE EXPECTED_CURRENT | prune KEEP_COUNT}" ;;
 esac

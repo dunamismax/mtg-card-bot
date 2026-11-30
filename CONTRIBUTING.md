@@ -26,6 +26,7 @@ uv run pytest
 
 ```text
 src/mtg_card_bot/
+  __init__.py
   __main__.py
   bot.py
   config.py
@@ -62,3 +63,4 @@ tests/
 - Respect Scryfall's rate limits (https://scryfall.com/docs/api/rate-limits):
   route every API call through `ScryfallClient` so requests stay spaced.
 - Keep packaging and tooling configuration in `pyproject.toml`.
+- Note user-visible changes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md).
