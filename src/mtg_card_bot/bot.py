@@ -320,8 +320,8 @@ class MTGCardBot(discord.Client):
         if plan is None or plan.help or plan.usage_error:
             return
         previous = self._plan_message(before.content)
-        already = previous.requests if previous else []
-        fresh = [request for request in plan.requests if request not in already]
+        already = {request.key for request in previous.requests} if previous else set()
+        fresh = [request for request in plan.requests if request.key not in already]
         if not fresh:
             return
         if not self._allow_user(after.author.id):
@@ -502,14 +502,14 @@ class MTGCardBot(discord.Client):
             if not resolution.ok and id(resolution) not in reported:
                 reply.embeds.append(embeds.error_embed(embeds.failure_text(resolution)))
 
+        notices: list[discord.Embed] = []
         if truncated:
-            reply.embeds.append(
+            notices.append(
                 embeds.error_embed(
                     f"Only the first {MAX_CARDS_PER_MESSAGE} cards were looked up."
                 )
             )
-        reply.embeds = reply.embeds[:MAX_EMBEDS_PER_MESSAGE]
-        return reply
+        return fit_reply(reply, notices)
 
     async def _add_grid(
         self, reply: Reply, found: list[Resolution], failed: list[Resolution]
@@ -621,6 +621,57 @@ class MTGCardBot(discord.Client):
             for user, state in self._rate_buckets.items()
             if now - state[1] < refill
         }
+
+
+def _embeds_fit(items: list[discord.Embed]) -> bool:
+    return (
+        len(items) <= MAX_EMBEDS_PER_MESSAGE
+        and sum(len(embed) for embed in items) <= embeds.EMBED_TOTAL_LIMIT
+    )
+
+
+def _omitted_text(count: int) -> str:
+    noun = "result" if count == 1 else "results"
+    return (
+        f"{count} more {noun} did not fit in one message; "
+        "ask for fewer cards at a time."
+    )
+
+
+def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply:
+    """Keep a reply inside Discord's per-message embed count and size limits.
+
+    Discord rejects a message whose embeds together exceed 6,000 characters
+    or number more than ten. Notices (such as the truncation warning) are
+    always kept. When the results do not all fit, the notices are merged into
+    one embed that also says how many results were left out, results are kept
+    in order while they fit, and attachments only dropped embeds referenced are
+    dropped with them.
+    """
+    notices = list(notices or [])
+    if _embeds_fit(reply.embeds + notices):
+        return Reply(reply.embeds + notices, reply.files)
+
+    lines = [embed.description or "" for embed in notices]
+
+    def combined(omitted: int) -> discord.Embed:
+        return embeds.error_embed("\n".join([*lines, _omitted_text(omitted)]))
+
+    # Sized for the largest possible count so the final text always fits.
+    budget = embeds.EMBED_TOTAL_LIMIT - len(combined(len(reply.embeds)))
+    slots = MAX_EMBEDS_PER_MESSAGE - 1
+    kept: list[discord.Embed] = []
+    for embed in reply.embeds:
+        size = len(embed)
+        if len(kept) < slots and size <= budget:
+            kept.append(embed)
+            budget -= size
+    notice = combined(len(reply.embeds) - len(kept))
+    referenced = {embed.image.url for embed in kept if embed.image.url}
+    files = [
+        file for file in reply.files if f"attachment://{file.filename}" in referenced
+    ]
+    return Reply([*kept, notice], files)
 
 
 @asynccontextmanager

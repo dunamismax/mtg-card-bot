@@ -310,3 +310,114 @@ async def test_suggestions_skip_art_series_duplicates() -> None:
         "Conjurer's Closet",
         "Fire // Ice",
     ]
+
+
+async def test_random_lookup_honors_set_code() -> None:
+    client = FakeClient()
+
+    await resolver_for(client).resolve(CardRequest("", set_code="lea", random=True))
+    await resolver_for(client).resolve(
+        CardRequest("t:dragon", set_code="m10", random=True)
+    )
+
+    assert ("random", "e:lea") in client.calls
+    assert ("random", "t:dragon e:m10") in client.calls
+
+
+async def test_resolve_many_does_not_return_batched_tokens() -> None:
+    real = card("Ragavan, Nimble Pilferer")
+    client = FakeClient(
+        collection={
+            "ragavan": card("Ragavan", layout="token"),
+            "lightning bolt": card("Lightning Bolt"),
+        },
+        fuzzy={"Ragavan": card("Ragavan", layout="token")},
+        searches={'name:"Ragavan"': [real]},
+    )
+
+    results = await resolver_for(client).resolve_many(
+        [CardRequest("Ragavan"), CardRequest("Lightning Bolt")]
+    )
+
+    assert [r.card.name if r.card else None for r in results] == [
+        "Ragavan, Nimble Pilferer",
+        "Lightning Bolt",
+    ]
+
+
+async def test_missing_set_fallback_prefers_the_real_card() -> None:
+    client = FakeClient(
+        fuzzy={"Ragavan": card("Ragavan", layout="token")},
+        searches={'name:"Ragavan"': [card("Ragavan, Nimble Pilferer")]},
+    )
+
+    found, note = await resolver_for(client).resolve_name("Ragavan", "zzz")
+
+    assert found.name == "Ragavan, Nimble Pilferer"
+    assert note is not None and "No ZZZ printing" in note
+
+
+async def test_ambiguous_name_with_set_searches_that_set_first() -> None:
+    bolt_2xm = card("Lightning Bolt", set="2xm")
+    client = FakeClient(
+        fuzzy={
+            "bolt|2xm": not_found(ambiguous=True),
+            "bolt": not_found(ambiguous=True),
+        },
+        searches={
+            'name:"bolt" e:2xm': [bolt_2xm],
+            'name:"bolt"': [card("Lightning Bolt", set="lea")],
+        },
+    )
+
+    found, note = await resolver_for(client).resolve_name("bolt", "2xm")
+
+    assert found is bolt_2xm
+    assert note is not None and "most played" in note
+    assert "No 2XM" not in note
+
+
+async def test_ambiguous_name_reports_a_missing_set() -> None:
+    client = FakeClient(
+        fuzzy={
+            "bolt|zzz": not_found(ambiguous=True),
+            "bolt": not_found(ambiguous=True),
+        },
+        searches={'name:"bolt"': [card("Lightning Bolt")]},
+    )
+
+    found, note = await resolver_for(client).resolve_name("bolt", "zzz")
+
+    assert found.name == "Lightning Bolt"
+    assert note is not None and note.startswith("No ZZZ printing found")
+
+
+async def test_typo_recovery_keeps_the_requested_order() -> None:
+    bolt = card("Lightning Bolt", oracle_id="bolt-oracle")
+    priciest = card("Lightning Bolt", set="lea")
+    client = FakeClient(
+        fuzzy={"lightnin bolt": bolt},
+        searches={"oracleid:bolt-oracle": [priciest]},
+    )
+
+    resolution = await resolver_for(client).resolve(
+        CardRequest("lightnin bolt order:usd dir:desc")
+    )
+
+    assert resolution.card is priciest
+    assert ("search", "oracleid:bolt-oracle", "usd") in client.calls
+    assert [c for c in client.calls if c[0] == "unique"] == [
+        ("unique", "prints"),
+        ("unique", "prints"),
+    ]
+
+
+async def test_boolean_queries_reach_scryfall_in_order() -> None:
+    goblin = card("Goblin Guide")
+    client = FakeClient(searches={"(t:goblin or t:elf) c:r": [goblin]})
+
+    resolution = await resolver_for(client).resolve(
+        CardRequest("(t:goblin or t:elf) c:r")
+    )
+
+    assert resolution.card is goblin

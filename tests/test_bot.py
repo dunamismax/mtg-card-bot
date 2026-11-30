@@ -8,7 +8,8 @@ import discord
 import pytest
 import pytest_asyncio
 
-from mtg_card_bot.bot import MTGCardBot
+from mtg_card_bot import embeds as embed_builders
+from mtg_card_bot.bot import MTGCardBot, Reply, fit_reply
 from mtg_card_bot.config import MTGConfig
 from mtg_card_bot.errors import ErrorType, create_error
 from mtg_card_bot.lookup import Resolution
@@ -513,6 +514,18 @@ async def test_edit_looks_up_only_new_cards(
     assert batches == [[CardRequest("lightning bolt")]]
 
 
+async def test_edit_ignores_case_only_changes(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batches = stub_resolver(bot, monkeypatch, {"shock": make_card(name="Shock")})
+    before = FakeMessage("[[bolt]]")
+    after = FakeMessage("[[Bolt]] [[ shock ]]", channel=before.channel)
+
+    await bot.on_message_edit(cast(Any, before), cast(Any, after))
+
+    assert batches == [[CardRequest("shock")]]
+
+
 async def test_old_or_unchanged_edits_are_ignored(
     bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -546,3 +559,101 @@ def test_prune_state_forgets_old_entries(bot: MTGCardBot) -> None:
 def test_slash_commands_are_registered(bot: MTGCardBot) -> None:
     names = {command.name for command in bot.tree.get_commands()}
     assert names == {"card", "price", "rules", "legality", "art", "random", "help"}
+
+
+# -- Discord message limits ---------------------------------------------------
+
+
+def _big_embed(title: str, size: int = 2500) -> discord.Embed:
+    return discord.Embed(title=title, description="x" * size)
+
+
+def test_fit_reply_keeps_combined_embeds_under_discord_limit() -> None:
+    reply = Reply([_big_embed(f"Rulings {i}") for i in range(4)])
+
+    fitted = fit_reply(reply)
+
+    assert (
+        sum(len(embed) for embed in fitted.embeds) <= embed_builders.EMBED_TOTAL_LIMIT
+    )
+    assert [embed.title for embed in fitted.embeds] == [
+        "Rulings 0",
+        "Rulings 1",
+        "Error",
+    ]
+    assert "2 more results did not fit" in (fitted.embeds[-1].description or "")
+
+
+def test_fit_reply_keeps_truncation_notice_with_ten_results() -> None:
+    reply = Reply([discord.Embed(title=f"Card {i}") for i in range(10)])
+    notice = embed_builders.error_embed("Only the first 10 cards were looked up.")
+
+    fitted = fit_reply(reply, [notice])
+
+    assert len(fitted.embeds) == 10
+    last = fitted.embeds[-1].description or ""
+    assert "Only the first 10 cards were looked up." in last
+    assert "1 more result did not fit" in last
+
+
+def test_fit_reply_drops_attachments_of_dropped_embeds() -> None:
+    kept = _big_embed("Kept", 5000)
+    kept.set_image(url="attachment://card-1.jpg")
+    dropped = _big_embed("Dropped", 3000)
+    dropped.set_image(url="attachment://card-2.jpg")
+    files = [
+        discord.File(io.BytesIO(b"1"), filename="card-1.jpg"),
+        discord.File(io.BytesIO(b"2"), filename="card-2.jpg"),
+    ]
+
+    fitted = fit_reply(Reply([kept, dropped], files))
+
+    assert [file.filename for file in fitted.files] == ["card-1.jpg"]
+
+
+def test_fit_reply_leaves_small_replies_alone() -> None:
+    reply = Reply([discord.Embed(title="Bolt")])
+    assert fit_reply(reply).embeds == reply.embeds
+
+
+async def test_many_rulings_lookups_fit_in_one_message(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_resolver(
+        bot,
+        monkeypatch,
+        {name: make_card(name=name.title()) for name in ("bolt", "shock", "opt")},
+    )
+    rulings = [
+        {"source": "wotc", "published_at": "2024-01-01", "comment": "y" * 1000}
+        for _ in range(8)
+    ]
+    monkeypatch.setattr(
+        bot.scryfall_client, "get_card_rulings", AsyncMock(return_value=rulings)
+    )
+
+    message = await send(bot, "[[?bolt]] [[?shock]] [[?opt]]")
+
+    sent = message.channel.sent_messages[0]["embeds"]
+    assert sum(len(embed) for embed in sent) <= embed_builders.EMBED_TOTAL_LIMIT
+    assert "did not fit" in (sent[-1].description or "")
+
+
+async def test_modal_double_faced_card_shows_its_mana_cost(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mdfc = make_card(
+        name="Sea Gate Restoration // Sea Gate, Reborn",
+        layout="modal_dfc",
+        mana_cost="",
+        card_faces=[
+            {"name": "Sea Gate Restoration", "mana_cost": "{4}{U}{U}{U}"},
+            {"name": "Sea Gate, Reborn", "mana_cost": ""},
+        ],
+    )
+    stub_resolver(bot, monkeypatch, {"sea gate": mdfc})
+
+    message = await send(bot, "!sea gate")
+
+    embed = message.channel.sent_messages[0]["embeds"][0]
+    assert "**Mana Cost:** {4}{U}{U}{U}" in (embed.description or "")

@@ -69,8 +69,9 @@ def _footer(card: Card) -> str:
 
 def _cost_line(card: Card) -> str:
     parts = []
-    if card.mana_cost:
-        parts.append(f"**Mana Cost:** {card.mana_cost}")
+    mana_cost = card.get_mana_cost()
+    if mana_cost:
+        parts.append(f"**Mana Cost:** {mana_cost}")
     prices = card.get_price_summary()
     if prices:
         parts.append(f"**Price:** {prices}")
@@ -349,7 +350,8 @@ def help_embed(prefix: str) -> discord.Embed:
             "`[[Lightning Bolt]]` • anywhere in a message\n"
             f"`{prefix}lightning bolt` • prefix lookup\n"
             "`/card` • slash command with name autocomplete\n"
-            f"`{prefix}random` • random card (filters work: `{prefix}random t:dragon`)"
+            f"`{prefix}random` • random card (filters work: `{prefix}random t:dragon`, "
+            "`[[random|MH3]]`)"
         ),
         inline=False,
     )

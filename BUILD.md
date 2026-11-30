@@ -45,7 +45,7 @@ regression test for every fix.
 
 ### Work
 
-- [ ] **Re-check 429 lockout after sleeping in `ScryfallClient._wait_for_slot`**
+- [x] **Re-check 429 lockout after sleeping in `ScryfallClient._wait_for_slot`**
       ([src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py))
   - After `await asyncio.sleep(delay)`, check `self._blocked_until > time.monotonic()`
     again and raise `self._rate_limited_error()` so already-queued coroutines
@@ -53,7 +53,7 @@ regression test for every fix.
   - Decouple strict-endpoint future slot reservations from
     `self._next_slot["default"]` so a burst of `/cards/search` calls does not
     push `/cards/autocomplete` past Discord's 2.5-second autocomplete timeout.
-- [ ] **Display mana cost for double-faced and modal cards**
+- [x] **Display mana cost for double-faced and modal cards**
       ([src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py),
       [src/mtg_card_bot/embeds.py](src/mtg_card_bot/embeds.py))
   - Add `Card.get_mana_cost()` returning `self.mana_cost` when present and
@@ -61,7 +61,7 @@ regression test for every fix.
     with `" // "`.
   - Use `card.get_mana_cost()` in `embeds._cost_line()` so `transform`,
     `modal_dfc`, and `reversible_card` layouts show their mana cost.
-- [ ] **Apply token filtering and card validation to multi-card batch hits**
+- [x] **Apply token filtering and card validation to multi-card batch hits**
       ([src/mtg_card_bot/lookup.py](src/mtg_card_bot/lookup.py),
       [src/mtg_card_bot/scryfall.py](src/mtg_card_bot/scryfall.py))
   - In `CardResolver.resolve_many`, check `card.is_valid_card()` and apply the
@@ -73,7 +73,7 @@ regression test for every fix.
   - Wrap `response.json()` in `ScryfallClient.get_cards_by_names` in
     `try ... except ValueError` (matching `_get_json`) and deduplicate requested
     names case-insensitively before batching.
-- [ ] **Fix Scryfall query parsing and fallback edge cases**
+- [x] **Fix Scryfall query parsing and fallback edge cases**
       ([src/mtg_card_bot/query.py](src/mtg_card_bot/query.py),
       [src/mtg_card_bot/lookup.py](src/mtg_card_bot/lookup.py),
       [src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py))
@@ -102,7 +102,7 @@ regression test for every fix.
     `[[Random Encounter]]`) in `parse_card_request`: only interpret
     `RANDOM_WORDS` as random when there are no trailing words or the trailing
     tokens contain Scryfall filter syntax.
-- [ ] **Respect Discord's combined message embed budget and truncation notice**
+- [x] **Respect Discord's combined message embed budget and truncation notice**
       ([src/mtg_card_bot/bot.py](src/mtg_card_bot/bot.py),
       [src/mtg_card_bot/embeds.py](src/mtg_card_bot/embeds.py))
   - Enforce Discord's 6,000-character combined embed limit across *all* embeds
@@ -111,7 +111,7 @@ regression test for every fix.
   - Ensure the `truncated=True` warning in `MTGCardBot.build_reply` is not
     silently sliced off by `reply.embeds[:MAX_EMBEDS_PER_MESSAGE]` when 10
     non-`CARD` embeds are already present.
-- [ ] **Use event-loop-safe signal handling and clean shutdown**
+- [x] **Use event-loop-safe signal handling and clean shutdown**
       ([src/mtg_card_bot/__main__.py](src/mtg_card_bot/__main__.py))
   - Replace direct `logger.info` and `shutdown_event.set()` calls inside
     `signal.signal()` with `asyncio.get_running_loop().add_signal_handler(...)`
@@ -123,11 +123,11 @@ regression test for every fix.
 
 ### Acceptance criteria
 
-- [ ] Every bug above has a dedicated offline test that fails without the fix
+- [x] Every bug above has a dedicated offline test that fails without the fix
       and passes with it.
-- [ ] All four verification gates (`ruff check`, `ruff format --check`,
+- [x] All four verification gates (`ruff check`, `ruff format --check`,
       `pyright`, `pytest`) pass.
-- [ ] Any user-visible syntax or behavior refinement is reflected in
+- [x] Any user-visible syntax or behavior refinement is reflected in
       [README.md](README.md) and `embeds.help_embed`.
 
 ---

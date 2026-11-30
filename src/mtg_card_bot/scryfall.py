@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import random
 import time
 from collections import OrderedDict
 from contextlib import suppress
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -44,6 +45,8 @@ STRICT_INTERVAL = 0.5
 DEFAULT_INTERVAL = 0.1
 LOCKOUT_SECONDS = 30.0
 COLLECTION_BATCH = 75
+# Fuzzy matching can land on these; players almost always mean a real card.
+NON_GAME_LAYOUTS = frozenset({"token", "double_faced_token", "emblem", "art_series"})
 
 
 def normalize_name(name: str) -> str:
@@ -131,6 +134,16 @@ class Card:
     def is_valid_card(self) -> bool:
         """Check if the card has valid data for display."""
         return self.object == "card" and bool(self.name or self.card_faces)
+
+    def is_game_card(self) -> bool:
+        """A real card rather than a token, emblem, or art series entry."""
+        return self.is_valid_card() and self.layout not in NON_GAME_LAYOUTS
+
+    def get_mana_cost(self) -> str:
+        """Mana cost, joining each face's cost for double-faced and modal cards."""
+        if self.mana_cost:
+            return self.mana_cost
+        return " // ".join(face.mana_cost for face in self.card_faces if face.mana_cost)
 
     # -- images ------------------------------------------------------------
 
@@ -271,6 +284,20 @@ def _stats_line(
     return ""
 
 
+def _read_json(response: httpx.Response) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise errors.create_error(
+            errors.ErrorType.API, "Scryfall returned an unreadable response", e
+        ) from e
+    if not isinstance(data, dict):
+        raise errors.create_error(
+            errors.ErrorType.API, "Scryfall returned an unexpected response"
+        )
+    return cast(dict[str, Any], data)
+
+
 class SearchResult:
     """Represents the result of a card search query."""
 
@@ -389,6 +416,10 @@ class ScryfallClient:
         self.default_interval = DEFAULT_INTERVAL
         self._schedule_lock = asyncio.Lock()
         self._next_slot: dict[str, float] = {}
+        # Start times of every reserved request, kept sorted, so requests to any
+        # endpoint stay default_interval apart without strict-endpoint backlogs
+        # delaying fast endpoints such as autocomplete.
+        self._reserved: list[float] = []
         self._blocked_until = 0.0
 
     async def close(self) -> None:
@@ -416,25 +447,45 @@ class ScryfallClient:
         )
 
     async def _wait_for_slot(self, endpoint: str) -> None:
-        """Reserve the next request slot allowed for this endpoint and wait for it."""
+        """Reserve the next request slot allowed for this endpoint and wait for it.
+
+        Strict endpoints are spaced ``strict_interval`` apart from each other, and
+        every request is spaced ``default_interval`` from every other one. A
+        backlog of strict requests therefore leaves the gaps between them free
+        for other endpoints instead of queueing those behind the whole backlog.
+        """
         bucket = self._bucket(endpoint)
-        interval = (
-            self.strict_interval if bucket != "default" else self.default_interval
-        )
         async with self._schedule_lock:
             now = time.monotonic()
             if self._blocked_until > now:
                 raise self._rate_limited_error()
-            start = max(
-                now,
-                self._next_slot.get(bucket, 0.0),
-                self._next_slot.get("default", 0.0),
-            )
-            self._next_slot[bucket] = start + interval
-            self._next_slot["default"] = start + self.default_interval
+            start = self._reserve(bucket, now)
         delay = start - now
         if delay > 0:
             await asyncio.sleep(delay)
+            # A 429 may have arrived while this request waited for its slot.
+            if self._blocked_until > time.monotonic():
+                raise self._rate_limited_error()
+
+    def _reserve(self, bucket: str, now: float) -> float:
+        gap = self.default_interval
+        horizon = now - gap
+        drop = bisect.bisect_right(self._reserved, horizon)
+        del self._reserved[:drop]
+
+        start = now
+        if bucket != "default":
+            start = max(start, self._next_slot.get(bucket, 0.0))
+        for reserved in self._reserved:
+            if reserved <= start - gap:
+                continue
+            if reserved >= start + gap:
+                break
+            start = reserved + gap
+        bisect.insort(self._reserved, start)
+        if bucket != "default":
+            self._next_slot[bucket] = start + self.strict_interval
+        return start
 
     def _handle_429(self, response: httpx.Response, endpoint: str) -> None:
         retry_after = LOCKOUT_SECONDS
@@ -536,21 +587,18 @@ class ScryfallClient:
 
         raise errors.create_error(errors.ErrorType.API, "Request failed")
 
-    async def _get_json(self, endpoint: str, *, cache: bool = True) -> dict[str, Any]:
+    async def _get_json(
+        self, endpoint: str, *, cache: bool = True, cache_key: str | None = None
+    ) -> dict[str, Any]:
+        key = cache_key or endpoint
         if cache:
-            cached = self.cache.get(endpoint)
+            cached = self.cache.get(key)
             if cached is not None:
                 self.logger.debug("Cache hit", endpoint=endpoint)
                 return cached
-        response = await self._request(endpoint)
-        try:
-            data = response.json()
-        except ValueError as e:
-            raise errors.create_error(
-                errors.ErrorType.API, "Scryfall returned an unreadable response", e
-            ) from e
+        data = _read_json(await self._request(endpoint))
         if cache:
-            self.cache.set(endpoint, data)
+            self.cache.set(key, data)
         return data
 
     # -- card lookups ----------------------------------------------------------
@@ -584,7 +632,8 @@ class ScryfallClient:
             raise errors.create_error(
                 errors.ErrorType.VALIDATION, "Set code and collector number required"
             )
-        endpoint = f"/cards/{quote(set_code.lower())}/{quote(number.lower())}"
+        # Collector numbers are case-sensitive on Scryfall (PLST "ULG-73").
+        endpoint = f"/cards/{quote(set_code.lower())}/{quote(number, safe='')}"
         return Card(await self._get_json(endpoint))
 
     async def get_cards_by_names(self, names: list[str]) -> dict[str, Card]:
@@ -593,13 +642,17 @@ class ScryfallClient:
         Returns found cards keyed by the normalized names they answer to
         (the full name and each face name). Missing names are simply absent.
         """
-        wanted = list(dict.fromkeys(name for name in names if name.strip()))
+        wanted: dict[str, str] = {}
+        for name in names:
+            key = normalize_name(name)
+            if key:
+                wanted.setdefault(key, " ".join(name.split()))
         found: dict[str, Card] = {}
         uncached: list[str] = []
-        for name in wanted:
-            cached = self.cache.get(f"collection:{normalize_name(name)}")
+        for key, name in wanted.items():
+            cached = self.cache.get(f"collection:{key}")
             if cached is not None:
-                found[normalize_name(name)] = Card(cached)
+                found[key] = Card(cached)
             else:
                 uncached.append(name)
 
@@ -609,7 +662,7 @@ class ScryfallClient:
                 "/cards/collection",
                 json_body={"identifiers": [{"name": name} for name in batch]},
             )
-            data = response.json()
+            data = _read_json(response)
             cards = [(Card(item), item) for item in data.get("data", [])]
             for name in batch:
                 key = normalize_name(name)

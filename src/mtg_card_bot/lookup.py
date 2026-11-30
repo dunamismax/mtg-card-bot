@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from . import errors, logging
 from .query import CardRequest, LookupMode, ParsedQuery, name_search_query
 from .scryfall import (
+    NON_GAME_LAYOUTS,
     Card,
     ScryfallClient,
     SearchResult,
@@ -29,8 +30,6 @@ from .scryfall import (
 )
 
 RESOLVE_TIMEOUT = 30.0
-# Fuzzy matching can land on these; players almost always mean a real card.
-NON_GAME_LAYOUTS = frozenset({"token", "double_faced_token", "emblem", "art_series"})
 # Sorting by price should consider every printing, not one per card.
 PRICE_ORDERS = frozenset({"usd", "eur", "tix"})
 MAX_SUGGESTIONS = 5
@@ -121,7 +120,9 @@ class CardResolver:
         async def resolve_one(request: CardRequest) -> Resolution:
             if request in batchable:
                 card = found.get(normalize_name(_plain_name(request.parsed.name)))
-                if card is not None:
+                # An exact-name hit on a token ("Ragavan") or art series card
+                # takes the single-card path, which prefers the real card.
+                if card is not None and card.is_game_card():
                     return Resolution(request, card)
             return await self.resolve(request)
 
@@ -130,7 +131,10 @@ class CardResolver:
     async def resolve_card(self, request: CardRequest) -> tuple[Card, str | None]:
         """Resolve one request, raising MTGError when nothing matches."""
         if request.random:
-            return await self.client.get_random_card(request.query), None
+            query = request.query
+            if request.set_code:
+                query = f"{query} e:{request.set_code}".strip()
+            return await self.client.get_random_card(query), None
         if request.set_code and request.collector_number:
             return (
                 await self.client.get_card_by_set_number(
@@ -146,10 +150,11 @@ class CardResolver:
     async def _resolve_filtered(
         self, parsed: ParsedQuery, set_code: str | None
     ) -> tuple[Card, str | None]:
-        filters = list(parsed.filters)
+        filter_text = parsed.filter_text
+        query = parsed.search_text
         if set_code:
-            filters.append(f"e:{set_code}")
-        query = " ".join([parsed.name, *filters]).strip()
+            filter_text = f"{filter_text} e:{set_code}".strip()
+            query = f"{query} e:{set_code}".strip()
         unique = "prints" if parsed.order in PRICE_ORDERS else None
         try:
             card = await self.client.search_card_first(
@@ -162,25 +167,29 @@ class CardResolver:
                 raise
 
         # The name words probably have a typo: find the card, then re-apply
-        # the filters to that exact card so the requested printing still wins.
+        # the filters and ordering to that exact card so the requested printing
+        # (or the most expensive one, for order:usd) still wins.
         card, _ = await self.resolve_name(name, None)
-        if not filters:
-            return card, f"Closest match for {_code(name)}"
+        note = f"Closest match for {_code(name)}"
+        if not filter_text and not parsed.order:
+            return card, note
         exact = f"oracleid:{card.oracle_id}" if card.oracle_id else f'!"{card.name}"'
         try:
             filtered = await self.client.search_card_first(
-                f"{exact} {' '.join(filters)}",
+                f"{exact} {filter_text}".strip(),
                 parsed.order,
                 parsed.direction,
                 unique=unique,
             )
-            return filtered, f"Closest match for {_code(name)}"
+            return filtered, note
         except errors.MTGError as e:
             if not _is_not_found(e):
                 raise
+        if not filter_text:
+            return card, note
         return card, (
             f"No printing of {card.get_display_name()} matches "
-            f"{_code(' '.join(filters))} — showing the default printing"
+            f"{_code(filter_text)} — showing the default printing"
         )
 
     async def resolve_name(
@@ -203,20 +212,32 @@ class CardResolver:
                 return await self._prefer_real_card(name, card), None
             return card, None
 
+        missing_set = ""
         if set_code:
+            missing_set = f"No {set_code.upper()} printing found — "
             try:
                 card = await self.client.get_card_by_name(name)
             except errors.MTGError as e:
                 if not _is_not_found(e):
                     raise
+                ambiguous = ambiguous or is_ambiguous_error(e)
             else:
+                if card.layout in NON_GAME_LAYOUTS:
+                    card = await self._prefer_real_card(name, card)
                 return card, (
                     f"No {set_code.upper()} printing of {card.get_display_name()} "
                     "— showing the default printing"
                 )
 
         words = name.split()
-        result = await self._name_search(words)
+        result = None
+        if set_code:
+            # An ambiguous name ("bolt|2xm") can still pin down a printing.
+            result = await self._name_search(words, f"e:{set_code}")
+            if result is not None:
+                missing_set = ""
+        if result is None:
+            result = await self._name_search(words)
         if result is not None:
             card = result.data[0]
             others = [c.name for c in result.data[1:] if c.name != card.name]
@@ -229,11 +250,11 @@ class CardResolver:
                 note = f"Closest match for {_code(name)}"
             if others:
                 note += ". Also: " + ", ".join(others[:MAX_SUGGESTIONS])
-            return card, note
+            return card, missing_set + note
 
         best = await self._longest_matching_prefix(words)
         if best is not None:
-            return best.data[0], f"Closest match for {_code(name)}"
+            return best.data[0], f"{missing_set}Closest match for {_code(name)}"
 
         suggestions = await self.suggest(name)
         raise errors.create_error(
@@ -259,10 +280,14 @@ class CardResolver:
                 return candidate
         return token
 
-    async def _name_search(self, words: list[str]) -> SearchResult | None:
+    async def _name_search(
+        self, words: list[str], extra: str = ""
+    ) -> SearchResult | None:
         query = name_search_query(words)
         if not query:
             return None
+        if extra:
+            query = f"{query} {extra}"
         try:
             result = await self.client.search_cards(query, order="edhrec")
         except errors.MTGError as e:

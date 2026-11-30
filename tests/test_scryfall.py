@@ -425,3 +425,159 @@ def test_double_faced_card_images_and_rules_text() -> None:
     rules = card.get_rules_text()
     assert "**Delver of Secrets {U}**" in rules
     assert "**3/2**" in rules
+
+
+async def test_queued_requests_abort_during_a_429_lockout() -> None:
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        # Answer after the second request has reserved its slot and is waiting.
+        await asyncio.sleep(0.01)
+        return httpx.Response(429)
+
+    client = await _make_mock_client(handler)
+    client.strict_interval = 0.05
+    try:
+        results = await asyncio.gather(
+            client.get_card_by_name("Opt"),
+            client.get_card_by_name("Shock"),
+            return_exceptions=True,
+        )
+    finally:
+        await client.close()
+
+    assert call_count == 1
+    assert all(
+        isinstance(result, errors.MTGError)
+        and result.error_type is errors.ErrorType.RATE_LIMIT
+        for result in results
+    )
+
+
+async def test_autocomplete_is_not_queued_behind_strict_searches() -> None:
+    import time
+
+    finished: dict[str, float] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        finished[str(request.url)] = time.monotonic()
+        if request.url.path == "/cards/autocomplete":
+            return httpx.Response(200, json={"object": "catalog", "data": ["Opt"]})
+        return httpx.Response(200, json={"object": "list", "data": []})
+
+    client = await _make_mock_client(handler)
+    client.strict_interval = 0.2
+    client.default_interval = 0.01
+    try:
+        started = time.monotonic()
+        searches = [
+            asyncio.create_task(client.search_cards(f"t:goblin mv={n}"))
+            for n in range(5)
+        ]
+        await asyncio.sleep(0)
+        names = await client.autocomplete("op")
+        autocomplete_elapsed = time.monotonic() - started
+        await asyncio.gather(*searches)
+    finally:
+        await client.close()
+
+    assert names == ["Opt"]
+    # Five strict searches need 0.8 s; autocomplete fits between them.
+    assert autocomplete_elapsed < 0.15
+    assert max(finished.values()) - started >= 0.75
+
+
+async def test_collection_lookup_rejects_unreadable_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>oops</html>")
+
+    client = await _make_mock_client(handler)
+    try:
+        with pytest.raises(errors.MTGError) as exc_info:
+            await client.get_cards_by_names(["Opt", "Shock"])
+    finally:
+        await client.close()
+
+    assert exc_info.value.error_type is errors.ErrorType.API
+
+
+async def test_collection_lookup_dedupes_names_ignoring_case() -> None:
+    import json
+
+    bodies: list[dict[str, list[dict[str, str]]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"data": [_card_json("Lightning Bolt")]})
+
+    client = await _make_mock_client(handler)
+    try:
+        found = await client.get_cards_by_names(
+            ["Lightning Bolt", "lightning  bolt", "LIGHTNING BOLT"]
+        )
+    finally:
+        await client.close()
+
+    assert bodies == [{"identifiers": [{"name": "Lightning Bolt"}]}]
+    assert list(found) == ["lightning bolt"]
+
+
+async def test_set_number_lookup_keeps_collector_number_case() -> None:
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(200, json=_card_json("Lightning Bolt"))
+
+    client = await _make_mock_client(handler)
+    try:
+        await client.get_card_by_set_number("PLST", "ULG-73")
+    finally:
+        await client.close()
+
+    assert urls == ["https://api.scryfall.com/cards/plst/ULG-73"]
+
+
+def test_mana_cost_joins_faces_of_modal_cards() -> None:
+    mdfc = Card(
+        {
+            "object": "card",
+            "name": "Sea Gate Restoration // Sea Gate, Reborn",
+            "layout": "modal_dfc",
+            "card_faces": [
+                {"name": "Sea Gate Restoration", "mana_cost": "{4}{U}{U}{U}"},
+                {"name": "Sea Gate, Reborn", "mana_cost": ""},
+            ],
+        }
+    )
+    split = Card(
+        {"object": "card", "name": "Fire // Ice", "mana_cost": "{1}{R} // {1}{U}"}
+    )
+    transform = Card(
+        {
+            "object": "card",
+            "name": "Delver of Secrets // Insectile Aberration",
+            "card_faces": [
+                {"name": "Delver of Secrets", "mana_cost": "{U}"},
+                {"name": "Insectile Aberration", "mana_cost": ""},
+            ],
+        }
+    )
+    reversible = Card(
+        {
+            "object": "card",
+            "name": "Zndrsplt // Zndrsplt",
+            "layout": "reversible_card",
+            "card_faces": [
+                {"name": "Zndrsplt", "mana_cost": "{2}{U}"},
+                {"name": "Zndrsplt", "mana_cost": "{2}{U}"},
+            ],
+        }
+    )
+
+    assert mdfc.get_mana_cost() == "{4}{U}{U}{U}"
+    assert split.get_mana_cost() == "{1}{R} // {1}{U}"
+    assert transform.get_mana_cost() == "{U}"
+    assert reversible.get_mana_cost() == "{2}{U} // {2}{U}"

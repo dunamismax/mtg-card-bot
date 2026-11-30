@@ -22,6 +22,8 @@ from enum import StrEnum
 MAX_CARDS_PER_MESSAGE = 10
 
 RANDOM_WORDS = frozenset({"random", "rand", "r"})
+# Scryfall's boolean operators; bare words between filters, not name words.
+BOOLEAN_WORDS = frozenset({"or", "and"})
 
 # Every keyword Scryfall's search syntax accepts (https://scryfall.com/docs/syntax),
 # plus ``sort`` and ``direction`` which the bot maps onto order/dir itself.
@@ -129,6 +131,7 @@ _CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 _SET_CODE_RE = re.compile(r"^[a-z0-9]{2,6}$", re.IGNORECASE)
 _COLLECTOR_NUMBER_RE = re.compile(r"^[0-9a-z★†-]{1,10}$", re.IGNORECASE)
 _SORT_VALUE_STRIP = "()[]{}.,;'\""
+_REGEX_OPENERS = frozenset(":=<>!")
 
 
 class LookupMode(StrEnum):
@@ -158,6 +161,8 @@ class ParsedQuery:
     filters: tuple[str, ...] = ()
     order: str | None = None
     direction: str | None = None
+    # Every name word and filter in the order typed, without order/dir hints.
+    terms: tuple[str, ...] = ()
 
     @property
     def has_filters(self) -> bool:
@@ -165,8 +170,19 @@ class ParsedQuery:
 
     @property
     def search_text(self) -> str:
-        """The query for Scryfall's search endpoint, without order/dir hints."""
+        """The query for Scryfall's search endpoint, without order/dir hints.
+
+        Terms keep their original order so boolean queries such as
+        ``(t:goblin or t:elf)`` reach Scryfall unchanged.
+        """
+        if self.terms:
+            return " ".join(self.terms)
         return " ".join(part for part in (self.name, *self.filters) if part)
+
+    @property
+    def filter_text(self) -> str:
+        """Only the filters (and boolean operators between them), in order."""
+        return " ".join(self.filters)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +198,17 @@ class CardRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "parsed", parse_query(self.query))
+
+    @property
+    def key(self) -> tuple[object, ...]:
+        """Identity for de-duplication: case and spacing of the query ignored."""
+        return (
+            self.mode,
+            " ".join(self.query.casefold().split()),
+            (self.set_code or "").lower(),
+            self.collector_number or "",
+            self.random,
+        )
 
     @property
     def label(self) -> str:
@@ -215,8 +242,7 @@ def _clean_sort_value(token: str) -> str:
 
 def parse_query(query: str) -> ParsedQuery:
     """Split a query into name words, filters, and order/dir hints."""
-    name_tokens: list[str] = []
-    filters: list[str] = []
+    entries: list[tuple[str, bool]] = []  # (token, is Scryfall syntax)
     order: str | None = None
     direction: str | None = None
 
@@ -230,17 +256,56 @@ def parse_query(query: str) -> ParsedQuery:
             if value in {"asc", "desc", "auto"}:
                 direction = value
             continue
-        if is_filter_token(token):
-            filters.append(token)
-        else:
-            name_tokens.append(token)
+        entries.append((token, is_filter_token(token)))
 
-    return ParsedQuery(" ".join(name_tokens), tuple(filters), order, direction)
+    if any(is_filter for _, is_filter in entries):
+        # "or", "and" and bare parentheses join filters; they are not name words.
+        entries = [
+            (token, is_filter or _is_operator(token)) for token, is_filter in entries
+        ]
+
+    return ParsedQuery(
+        " ".join(token for token, is_filter in entries if not is_filter),
+        tuple(token for token, is_filter in entries if is_filter),
+        order,
+        direction,
+        tuple(token for token, _ in entries),
+    )
+
+
+def _is_operator(token: str) -> bool:
+    bare = token.strip("()")
+    return not bare or bare.lower() in BOOLEAN_WORDS
 
 
 def has_filter_parameters(query: str) -> bool:
     """Return True when the query uses Scryfall search syntax."""
     return parse_query(query).has_filters
+
+
+def _split_printing(text: str) -> tuple[str, list[str]] | None:
+    """Split ``name|SET|NUMBER`` at the first ``|`` outside quotes and regexes.
+
+    Scryfall regex filters (``o:/draw|discard/``) and quoted phrases may hold a
+    ``|`` of their own, which must stay part of the query.
+    """
+    in_quote = False
+    in_regex = False
+    previous = ""
+    for index, char in enumerate(text):
+        if in_regex:
+            if char == "/" and previous != "\\":
+                in_regex = False
+        elif char == '"':
+            in_quote = not in_quote
+        elif not in_quote and char == "/" and previous in _REGEX_OPENERS:
+            in_regex = True
+        elif not in_quote and char == "|":
+            return text[:index].strip(), [
+                part.strip() for part in text[index + 1 :].split("|")
+            ]
+        previous = char
+    return None
 
 
 def parse_card_request(
@@ -254,17 +319,21 @@ def parse_card_request(
 
     set_code: str | None = None
     collector_number: str | None = None
-    if "|" in text:
-        name, *extras = (part.strip() for part in text.split("|"))
+    printing = _split_printing(text)
+    if printing is not None:
+        text, extras = printing
         if extras and _SET_CODE_RE.match(extras[0]):
             set_code = extras[0].lower()
             if len(extras) > 1 and _COLLECTOR_NUMBER_RE.match(extras[1]):
-                collector_number = extras[1].lower()
-        text = name
+                # Collector numbers are case-sensitive on Scryfall (PLST "ULG-73").
+                collector_number = extras[1]
 
     words = text.split()
     if words and words[0].lower() in RANDOM_WORDS:
-        return CardRequest(" ".join(words[1:]), mode, set_code, random=True)
+        rest = " ".join(words[1:])
+        # "Random Encounter" is a card; "random t:dragon" is a random lookup.
+        if not rest or has_filter_parameters(rest):
+            return CardRequest(rest, mode, set_code, random=True)
 
     if not text and not (set_code and collector_number):
         return None
@@ -275,9 +344,11 @@ def extract_bracket_requests(content: str) -> list[CardRequest]:
     """Find every ``[[...]]`` lookup outside of code spans, without duplicates."""
     visible = _CODE_RE.sub(" ", content)
     requests: list[CardRequest] = []
+    seen: set[tuple[object, ...]] = set()
     for inner in _BRACKET_RE.findall(visible):
         request = parse_card_request(inner, allow_modifiers=True)
-        if request is not None and request not in requests:
+        if request is not None and request.key not in seen:
+            seen.add(request.key)
             requests.append(request)
     return requests
 

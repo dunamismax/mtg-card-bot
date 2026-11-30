@@ -90,7 +90,7 @@ Slash commands appear in servers where the bot was invited with the
 - `[[Lightning Bolt]]` anywhere in a message, or several: `[[Bolt]] [[Counterspell]]`
 - `!lightning bolt`, or a list: `!bolt; counterspell; doom blade` (up to 10 cards)
 - `/card`, `/price`, `/rules`, `/legality`, `/art`, `/random`, `/help`
-- `!random` or `!random t:dragon r:mythic` for a random card
+- `!random`, `!random t:dragon r:mythic` or `[[random|MH3]]` for a random card
 - `!help` (aliases `!h`, `!?`) for the in-Discord guide
 
 ### Choosing what to show
@@ -107,11 +107,14 @@ Slash commands appear in servers where the bot was invited with the
 ### Printings and search syntax
 
 - `[[Sol Ring|LEA]]` picks a set; `[[Sol Ring|LEA|270]]` picks a collector number
+  (collector numbers are case-sensitive, as on Scryfall: `[[Bolt|PLST|ULG-73]]`)
 - Any Scryfall search filter works, including `e:who`, `type:legendary`,
   `mana>={5}` and `usd<1`
 - `order:` and `dir:` rank results; price orders such as `order:usd dir:desc`
   compare every printing
 - Unordered searches pick a random match from the first page for variety
+- Boolean queries keep their order: `(t:goblin or t:elf) c:r`, and a `|` inside
+  a regex or quotes (`o:/draw|discard/`) stays part of the search
 
 ## Development
 
