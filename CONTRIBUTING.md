@@ -37,7 +37,6 @@ src/mtg_card_bot/
   lookup.py
   query.py
   scryfall.py
-  views.py
 tests/
   conftest.py
   test_bot.py
@@ -50,7 +49,6 @@ tests/
   test_main.py
   test_query.py
   test_scryfall.py
-  test_views.py
 ```
 
 ## Notes

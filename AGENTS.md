@@ -44,9 +44,6 @@ itself: a push never changes the running bot.
 - Every Scryfall request goes through `ScryfallClient` in
   `src/mtg_card_bot/scryfall.py`, so requests stay spaced, cached and inside
   [Scryfall's rate limits](https://scryfall.com/docs/api/rate-limits).
-- Buttons (`src/mtg_card_bot/views.py`) page through data a lookup already
-  fetched. A button that needs Scryfall counts against the user's lookup rate
-  limit, and every view has a timeout.
 - Tests stay offline. Use mocks and the fakes in `tests/`, never a live
   Discord or Scryfall call.
 - Packaging and tool configuration live in `pyproject.toml`. Dependencies are

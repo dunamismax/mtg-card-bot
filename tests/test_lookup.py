@@ -483,26 +483,6 @@ async def test_suggestions_and_cheapest_printing_degrade_gracefully() -> None:
     )
 
 
-async def test_ambiguous_names_keep_the_other_matches_for_paging() -> None:
-    matches = [card("Lightning Bolt"), card("Boltwave"), card("Bolt Bend")]
-    client = FakeClient(
-        fuzzy={"bolt": not_found(ambiguous=True)},
-        searches={'name:"bolt"': matches},
-    )
-
-    resolution = await resolver_for(client).resolve(CardRequest("bolt"))
-
-    assert resolution.alternatives == matches
-
-
-async def test_exact_matches_have_nothing_to_page() -> None:
-    client = FakeClient(fuzzy={"opt": card("Opt")})
-
-    resolution = await resolver_for(client).resolve(CardRequest("opt"))
-
-    assert resolution.alternatives == []
-
-
 async def test_filtered_searches_carry_scryfall_warnings() -> None:
     goblins = [card("Goblin Guide"), card("Goblin King")]
 
@@ -524,4 +504,4 @@ async def test_filtered_searches_carry_scryfall_warnings() -> None:
     resolution = await resolver_for(client).resolve(CardRequest("t:goblin foo:bar"))
 
     assert resolution.warnings == ["Unknown keyword “foo” was ignored."]
-    assert resolution.alternatives == goblins
+    assert resolution.card in goblins

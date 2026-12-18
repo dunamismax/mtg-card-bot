@@ -26,7 +26,7 @@ FIELD_VALUE_LIMIT = 1024
 FOOTER_LIMIT = 2048
 EMBED_TOTAL_LIMIT = 6000
 MAX_RULINGS = 12
-SEARCH_PAGE_SIZE = 10
+SEARCH_LIMIT = 10
 WARNING_PREFIX = "⚠️ Scryfall: "
 
 RARITY_COLORS = {
@@ -123,20 +123,14 @@ def card_embed(
     image_url: str | None = None,
     back_face_url: str | None = None,
     warnings: list[str] | None = None,
-    page: tuple[int, int] | None = None,
 ) -> discord.Embed:
-    """The main lookup result: card image, cost, prices, and legality.
-
-    ``page`` is ``(index, count)`` when the reply pages through matches.
-    """
+    """The main lookup result: card image, cost, prices, and legality."""
     lines: list[str] = []
     if note:
         lines.append(f"*{note}*")
     elif query and query != "random" and has_filter_parameters(query):
         lines.append(f"*Filtered result for: {code(query)}*")
     lines.extend(f"*{line}*" for line in _warning_lines(warnings))
-    if page is not None and page[1] > 1:
-        lines.append(f"*Match {page[0] + 1} of {page[1]}*")
 
     has_image = bool(image_url) or card.has_image()
     if not has_image:
@@ -327,21 +321,12 @@ def text_embed(card: Card, *, note: str | None = None) -> discord.Embed:
     return embed
 
 
-def search_page_count(result: SearchResult, page_size: int = SEARCH_PAGE_SIZE) -> int:
-    return max(1, -(-len(result.data) // page_size))
-
-
 def search_embed(
-    query: str,
-    result: SearchResult,
-    *,
-    page: int = 0,
-    page_size: int = SEARCH_PAGE_SIZE,
+    query: str, result: SearchResult, *, limit: int = SEARCH_LIMIT
 ) -> discord.Embed:
-    """A numbered page of search matches with a link to every match on Scryfall."""
-    start = page * page_size
+    """The first numbered search matches with a link to every match on Scryfall."""
     lines: list[str] = []
-    for number, card in enumerate(result.data[start : start + page_size], start + 1):
+    for number, card in enumerate(result.data[:limit], 1):
         name = card.get_display_name()
         entry = (
             f"**{number}.** [{name}]({card.scryfall_uri})"
@@ -364,12 +349,8 @@ def search_embed(
         description=truncate("\n".join(lines), DESCRIPTION_LIMIT),
         color=COLOR_MULTI,
     )
-    shown = len(result.data)
-    end = min(start + page_size, shown)
-    footer = f"{start + 1}-{end} of {result.total_cards:,} matches"
-    pages = search_page_count(result, page_size)
-    if pages > 1:
-        footer += f" • Page {page + 1} of {pages}"
+    shown = min(limit, len(result.data))
+    footer = f"1-{shown} of {result.total_cards:,} matches"
     if result.total_cards > shown:
         footer += " • Open the title for every match on Scryfall"
     embed.set_footer(text=truncate(footer, FOOTER_LIMIT))
@@ -486,16 +467,15 @@ def help_embed(prefix: str) -> discord.Embed:
             f"`[[!name]]` image only • `[[$name]]` or `{prefix}price` prices\n"
             f"`[[?name]]` or `{prefix}rules` rulings • "
             f"`[[#name]]` or `{prefix}legal` legality\n"
-            f"`{prefix}art name` illustration • `{prefix}text name` Oracle text\n"
-            "Buttons under a card show the rest privately; only you can delete it"
+            f"`{prefix}art name` illustration • `{prefix}text name` Oracle text"
         ),
         inline=False,
     )
     embed.add_field(
         name="Search",
         value=(
-            f"`{prefix}search t:goblin c:r` or `/search` • numbered matches with a "
-            "Scryfall link; ◀ ▶ page through them"
+            f"`{prefix}search t:goblin c:r` or `/search` • the first numbered "
+            "matches with a link to the rest on Scryfall"
         ),
         inline=False,
     )

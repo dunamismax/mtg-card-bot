@@ -33,8 +33,6 @@ RESOLVE_TIMEOUT = 30.0
 # Sorting by price should consider every printing, not one per card.
 PRICE_ORDERS = frozenset({"usd", "eur", "tix"})
 MAX_SUGGESTIONS = 5
-# Matches kept from a search so a reply can page through them for free.
-MAX_PAGES = 25
 
 
 @dataclass(slots=True)
@@ -46,8 +44,6 @@ class Resolution:
     note: str | None = None
     error: Exception | None = None
     suggestions: list[str] = field(default_factory=list[str])
-    # Other matches from the same search (the card first), for paging.
-    alternatives: list[Card] = field(default_factory=list[Card])
     # Scryfall's notes about ignored or mistyped search terms.
     warnings: list[str] = field(default_factory=list[str])
 
@@ -69,13 +65,7 @@ class Match:
 
     card: Card
     note: str | None = None
-    alternatives: list[Card] = field(default_factory=list[Card])
     warnings: list[str] = field(default_factory=list[str])
-
-
-def _pages(result: SearchResult) -> list[Card]:
-    cards = result.data[:MAX_PAGES]
-    return cards if len(cards) > 1 else []
 
 
 def _code(text: str) -> str:
@@ -117,13 +107,7 @@ class CardResolver:
                     errors.ErrorType.NOT_FOUND, "No card found for query"
                 ),
             )
-        return Resolution(
-            request,
-            match.card,
-            match.note,
-            alternatives=match.alternatives,
-            warnings=match.warnings,
-        )
+        return Resolution(request, match.card, match.note, warnings=match.warnings)
 
     async def resolve_many(self, requests: list[CardRequest]) -> list[Resolution]:
         """Resolve several requests, batching exact names into one API call."""
@@ -186,7 +170,7 @@ class CardResolver:
             card, result = await self.client.pick_from_search(
                 query, parsed.order, parsed.direction, unique=unique
             )
-            return Match(card, None, _pages(result), result.warnings)
+            return Match(card, None, result.warnings)
         except errors.MTGError as e:
             name = _plain_name(parsed.name)
             if not _is_not_found(e) or len(name) < 2:
@@ -207,7 +191,7 @@ class CardResolver:
                 parsed.direction,
                 unique=unique,
             )
-            return Match(filtered, note, _pages(result), result.warnings)
+            return Match(filtered, note, result.warnings)
         except errors.MTGError as e:
             if not _is_not_found(e):
                 raise
@@ -283,14 +267,13 @@ class CardResolver:
                 note = f"Closest match for {_code(name)}"
             if others:
                 note += ". Also: " + ", ".join(others[:MAX_SUGGESTIONS])
-            return Match(card, missing_set + note, _pages(result))
+            return Match(card, missing_set + note)
 
         best = await self._longest_matching_prefix(words)
         if best is not None:
             return Match(
                 best.data[0],
                 f"{missing_set}Closest match for {_code(name)}",
-                _pages(best),
             )
 
         suggestions = await self.suggest(name)

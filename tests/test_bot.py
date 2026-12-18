@@ -707,7 +707,6 @@ def record_requests(
         requests: list[CardRequest],
         *,
         truncated: bool = False,
-        requester_id: int | None = None,
     ) -> Reply:
         seen.extend(requests)
         return Reply([embed_builders.card_embed(card or make_card())])
@@ -1068,79 +1067,45 @@ async def test_responders_skip_empty_replies_and_attach_files() -> None:
     assert interaction.followup.sent[0]["files"] == [file]
 
 
-# -- buttons, search and Phase 4 commands ---------------------------------------
+# -- replies without buttons, search and Phase 4 commands -----------------------
 
 
-class RecordingChannel(FakeChannel):
-    """Returns a sent-message object, as discord.py does."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.returned: list[object] = []
-
-    async def send(self, **kwargs: Any) -> Any:
-        await super().send(**kwargs)
-        sent = object()
-        self.returned.append(sent)
-        return sent
-
-
-async def test_single_card_reply_gets_buttons_and_pages(
+async def test_single_card_reply_is_just_the_card(
     bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mtg_card_bot.views import CardView
-
-    bolt, boltwave = make_card(), make_card(name="Boltwave", id="boltwave")
-
     async def resolve_many(requests: list[CardRequest]) -> list[Resolution]:
         return [
             Resolution(
                 requests[0],
-                bolt,
+                make_card(),
                 "`bolt` matches 2 cards",
-                alternatives=[bolt, boltwave],
                 warnings=["Unknown keyword “foo” was ignored."],
             )
         ]
 
     monkeypatch.setattr(bot.resolver, "resolve_many", resolve_many)
-    channel = RecordingChannel()
 
-    message = await send(bot, "!bolt foo:bar", channel=channel)
+    message = await send(bot, "!bolt foo:bar")
 
     sent = message.channel.sent_messages[0]
-    view = sent["view"]
-    assert isinstance(view, CardView)
-    assert view.cards == [bolt, boltwave]
-    assert view.requester_id == 1
-    assert view.message is channel.returned[0]
+    assert "view" not in sent
     description = sent["embeds"][0].description or ""
-    assert "Match 1 of 2" in description
+    assert "Match 1 of" not in description
     assert "⚠️ Scryfall: Unknown keyword" in description
 
 
-async def test_mode_replies_get_buttons_without_paging(
-    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stub_resolver(bot, monkeypatch, {"bolt": make_card()})
-    monkeypatch.setattr(bot.resolver, "cheapest_printing", AsyncMock(return_value=None))
-
-    message = await send(bot, "[[$bolt]]")
-
-    view = message.channel.sent_messages[0]["view"]
-    assert len(view.cards) == 1
-
-
-async def test_multi_card_replies_have_no_buttons(
-    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("content", ["[[bolt]]", "[[$bolt]]", "[[bolt]] [[opt]]"])
+async def test_replies_have_no_buttons(
+    bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch, content: str
 ) -> None:
     stub_resolver(bot, monkeypatch, {"bolt": make_card(), "opt": make_card(name="Opt")})
+    monkeypatch.setattr(bot.resolver, "cheapest_printing", AsyncMock(return_value=None))
     monkeypatch.setattr(
         "mtg_card_bot.bot.compose_card_grid",
         AsyncMock(return_value=io.BytesIO(b"jpeg")),
     )
 
-    message = await send(bot, "[[bolt]] [[opt]]")
+    message = await send(bot, content)
 
     assert "view" not in message.channel.sent_messages[0]
 
@@ -1177,8 +1142,6 @@ def _search_payload(count: int, **extra: Any) -> Any:
 async def test_search_lists_matches_with_a_scryfall_link(
     bot: MTGCardBot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mtg_card_bot.views import SearchView
-
     search = AsyncMock(return_value=_search_payload(12))
     monkeypatch.setattr(bot.scryfall_client, "search_cards", search)
 
@@ -1190,7 +1153,7 @@ async def test_search_lists_matches_with_a_scryfall_link(
     assert embed.title == "Search: t:goblin order:usd"
     assert embed.url == "https://scryfall.com/search?q=t%3Agoblin+order%3Ausd"
     assert (embed.description or "").startswith("**1.** [Goblin 0]")
-    assert isinstance(sent["view"], SearchView)
+    assert "view" not in sent
 
 
 @pytest.mark.parametrize(
@@ -1214,7 +1177,6 @@ async def test_search_failures_are_explained(
     reply = await bot.build_search_reply("t:nothing")
 
     assert (reply.embeds[0].description or "").startswith(expected)
-    assert reply.view is None
 
 
 async def test_search_needs_terms_beyond_ordering(bot: MTGCardBot) -> None:
@@ -1241,24 +1203,14 @@ async def test_search_slash_command(
     monkeypatch.setattr(
         bot.scryfall_client, "search_cards", AsyncMock(return_value=_search_payload(3))
     )
-    sent_messages: list[Any] = []
-
-    class WaitingFollowup(FakeFollowup):
-        async def send(self, **kwargs: Any) -> Any:
-            await super().send(**kwargs)
-            sent_messages.append(object())
-            return sent_messages[-1]
-
     interaction = FakeInteraction()
-    interaction.followup = WaitingFollowup()
     empty = FakeInteraction()
 
     await slash(bot, "search").callback(interaction, "t:goblin")
     await slash(bot, "search").callback(empty, "  ")
 
     sent = interaction.followup.sent[0]
-    assert sent["wait"] is True
-    assert sent["view"].message is sent_messages[0]
+    assert "view" not in sent
     assert sent["embeds"][0].title == "Search: t:goblin"
     assert empty.response.messages[0]["content"] == "Please provide a search."
 

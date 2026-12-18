@@ -802,8 +802,6 @@ class ScryfallClient:
 
         With an explicit order the top result is picked; without one a random
         card from the first page is picked so repeated queries show variety.
-        The page comes back with the picked card first, so a reply can page
-        through the other matches without another request.
         """
         result = await self.search_cards(query, order, direction, unique=unique)
         if result.total_cards == 0 or not result.data:
@@ -813,7 +811,6 @@ class ScryfallClient:
         card = result.data[0]
         if order is None and len(result.data) > 1:
             card = random.choice(result.data)
-            result.data = [card, *(c for c in result.data if c is not card)]
         return card, result
 
     async def get_card_rulings(self, card_id: str) -> list[dict[str, Any]]:

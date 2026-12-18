@@ -206,18 +206,16 @@ def test_text_embed_for_single_and_double_faced_cards() -> None:
     assert single.thumbnail.url == "small.jpg"
 
 
-def test_card_embed_shows_warnings_and_page_marker() -> None:
+def test_card_embed_shows_warnings() -> None:
     embed = card_embed(
         make_card(),
         query="sol ring foo:bar",
         warnings=["Unknown keyword “foo” was ignored."],
-        page=(0, 3),
     )
 
-    assert (embed.description or "").splitlines()[:2] == [
-        "*⚠️ Scryfall: Unknown keyword “foo” was ignored.*",
-        "*Match 1 of 3*",
-    ]
+    assert (embed.description or "").splitlines()[0] == (
+        "*⚠️ Scryfall: Unknown keyword “foo” was ignored.*"
+    )
 
 
 def test_with_warnings_folds_lines_into_the_note() -> None:
@@ -227,27 +225,27 @@ def test_with_warnings_folds_lines_into_the_note() -> None:
     assert embed.description == "*⚠️ Scryfall: w*"
 
 
-def test_search_embed_pages_and_footer() -> None:
+def test_search_embed_lists_the_first_matches() -> None:
     result = SearchResult({"total_cards": 500, "warnings": ["Ignored x:y."]})
     result.data = [
         make_card(name=f"Goblin {i}", id=f"g{i}", scryfall_uri="") for i in range(15)
     ]
 
     first = search_embed("t:goblin", result)
-    second = search_embed("t:goblin", result, page=1)
 
     first_lines = (first.description or "").splitlines()
     assert first_lines[0] == "**1.** Goblin 0 · {R} · Instant · $1000.00"
     assert "*⚠️ Scryfall: Ignored x:y.*" in first_lines
     assert first.footer.text == (
-        "1-10 of 500 matches • Page 1 of 2 • Open the title for every match on Scryfall"
+        "1-10 of 500 matches • Open the title for every match on Scryfall"
     )
-    assert (second.description or "").startswith("**11.** Goblin 10")
+    assert len(first_lines) == 11
 
 
-def test_help_mentions_search_text_and_buttons() -> None:
+def test_help_mentions_search_and_text() -> None:
     fields = {str(f.name): str(f.value) for f in help_embed("!").fields}
 
     assert "`!search t:goblin c:r`" in fields["Search"]
     assert "`!text name`" in fields["What to show"]
-    assert "Buttons" in fields["What to show"]
+    assert "Buttons" not in fields["What to show"]
+    assert "◀" not in fields["Search"]

@@ -30,7 +30,6 @@ from .query import (
     split_multi_query,
 )
 from .scryfall import Card, CardSet, ScryfallClient
-from .views import CardView, SearchView
 
 DUPLICATE_WINDOW = 2.5
 EDIT_WINDOW = 10 * 60
@@ -73,11 +72,10 @@ class MessagePlan:
 
 @dataclass(slots=True)
 class Reply:
-    """Embeds, attachments, and buttons to send back."""
+    """Embeds and attachments to send back."""
 
     embeds: list[discord.Embed] = field(default_factory=list[discord.Embed])
     files: list[discord.File] = field(default_factory=list[discord.File])
-    view: CardView | SearchView | None = None
 
 
 class Responder(Protocol):
@@ -96,15 +94,11 @@ class MessageResponder:
         kwargs: dict[str, Any] = {"embeds": reply.embeds}
         if reply.files:
             kwargs["files"] = reply.files
-        if reply.view is not None:
-            kwargs["view"] = reply.view
         to_reference = getattr(self.message, "to_reference", None)
         if to_reference is not None:
             kwargs["reference"] = to_reference(fail_if_not_exists=False)
             kwargs["mention_author"] = False
-        sent = await self.message.channel.send(**kwargs)
-        if reply.view is not None:
-            reply.view.message = sent
+        await self.message.channel.send(**kwargs)
 
 
 class InteractionResponder:
@@ -117,13 +111,7 @@ class InteractionResponder:
         kwargs: dict[str, Any] = {"embeds": reply.embeds}
         if reply.files:
             kwargs["files"] = reply.files
-        if reply.view is None:
-            await self.interaction.followup.send(**kwargs)
-            return
-        sent = await self.interaction.followup.send(
-            **kwargs, view=reply.view, wait=True
-        )
-        reply.view.message = sent
+        await self.interaction.followup.send(**kwargs)
 
 
 class MTGCardBot(discord.Client):
@@ -404,9 +392,7 @@ class MTGCardBot(discord.Client):
                     "Searching cards", user_id=str(message.author.id), query=plan.search
                 )
                 async with _typing(message.channel):
-                    reply = await self.build_search_reply(
-                        plan.search, requester_id=message.author.id
-                    )
+                    reply = await self.build_search_reply(plan.search)
                 await responder.send(reply)
                 return
             self.logger.info(
@@ -416,11 +402,7 @@ class MTGCardBot(discord.Client):
                 queries=" ; ".join(f"{r.mode.value}:{r.label}" for r in plan.requests),
             )
             async with _typing(message.channel):
-                reply = await self.build_reply(
-                    plan.requests,
-                    truncated=plan.truncated,
-                    requester_id=message.author.id,
-                )
+                reply = await self.build_reply(plan.requests, truncated=plan.truncated)
             await responder.send(reply)
         except discord.HTTPException as e:
             self.logger.error("Failed to send reply", status=e.status, error=str(e))
@@ -584,9 +566,7 @@ class MTGCardBot(discord.Client):
         )
         await interaction.response.defer(thinking=True)
         try:
-            reply = await self.build_search_reply(
-                query, requester_id=interaction.user.id
-            )
+            reply = await self.build_search_reply(query)
         except Exception as e:
             self.logger.error("Slash command search failed", error=str(e))
             reply = Reply([embeds.error_embed("Sorry, something went wrong.")])
@@ -614,7 +594,7 @@ class MTGCardBot(discord.Client):
         await interaction.response.defer(thinking=True)
         responder = InteractionResponder(interaction)
         try:
-            reply = await self.build_reply([request], requester_id=interaction.user.id)
+            reply = await self.build_reply([request])
         except Exception as e:
             self.logger.error("Slash command lookup failed", error=str(e))
             reply = Reply([embeds.error_embed("Sorry, something went wrong.")])
@@ -625,9 +605,7 @@ class MTGCardBot(discord.Client):
 
     # -- building replies ------------------------------------------------------
 
-    async def build_search_reply(
-        self, query: str, *, requester_id: int | None = None
-    ) -> Reply:
+    async def build_search_reply(self, query: str) -> Reply:
         """A numbered list of the cards matching a Scryfall search."""
         parsed = parse_query(query)
         if not parsed.search_text:
@@ -642,26 +620,12 @@ class MTGCardBot(discord.Client):
             return Reply([embeds.error_embed(embeds.search_failure_text(query, e))])
         if not result.data:
             return Reply([embeds.error_embed(f"No cards match {embeds.code(query)}.")])
-        view = (
-            SearchView(query, result, requester_id=requester_id)
-            if requester_id is not None
-            else None
-        )
-        return Reply([embeds.search_embed(query, result)], view=view)
+        return Reply([embeds.search_embed(query, result)])
 
     async def build_reply(
-        self,
-        requests: list[CardRequest],
-        *,
-        truncated: bool = False,
-        requester_id: int | None = None,
+        self, requests: list[CardRequest], *, truncated: bool = False
     ) -> Reply:
-        """Resolve requests and turn them into embeds, attachments and buttons.
-
-        A reply about exactly one card gets a :class:`CardView` when the
-        requester is known; card lookups that matched several cards can page
-        through them.
-        """
+        """Resolve requests and turn them into embeds and attachments."""
         resolutions = await self.resolver.resolve_many(requests)
 
         # "Ore Gorger,Skyfire Kirin" — a failed single lookup with commas is
@@ -701,9 +665,6 @@ class MTGCardBot(discord.Client):
             if not resolution.ok and id(resolution) not in reported:
                 reply.embeds.append(embeds.error_embed(embeds.failure_text(resolution)))
 
-        if requester_id is not None and len(resolutions) == 1 and resolutions[0].ok:
-            reply.view = self._card_view(resolutions[0], requester_id)
-
         notices: list[discord.Embed] = []
         if truncated:
             notices.append(
@@ -712,20 +673,6 @@ class MTGCardBot(discord.Client):
                 )
             )
         return fit_reply(reply, notices)
-
-    def _card_view(self, resolution: Resolution, requester_id: int) -> CardView:
-        card = resolution.card
-        assert card is not None
-        pages = resolution.alternatives
-        if resolution.request.mode is not LookupMode.CARD or not pages:
-            pages = [card]
-        return CardView(
-            pages,
-            requester_id=requester_id,
-            allow=self._allow_user,
-            rulings=lambda c: self.scryfall_client.get_card_rulings(c.id),
-            cheapest=self.resolver.cheapest_printing,
-        )
 
     async def _add_grid(
         self, reply: Reply, found: list[Resolution], failed: list[Resolution]
@@ -770,9 +717,6 @@ class MTGCardBot(discord.Client):
                 image_url=image_url,
                 back_face_url=back_face,
                 warnings=resolution.warnings,
-                page=(0, len(resolution.alternatives))
-                if resolution.alternatives
-                else None,
             )
         )
 
@@ -893,7 +837,7 @@ def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply
     """
     notices = list(notices or [])
     if _embeds_fit(reply.embeds + notices):
-        return Reply(reply.embeds + notices, reply.files, reply.view)
+        return Reply(reply.embeds + notices, reply.files)
 
     lines = [embed.description or "" for embed in notices]
 
@@ -914,7 +858,7 @@ def fit_reply(reply: Reply, notices: list[discord.Embed] | None = None) -> Reply
     files = [
         file for file in reply.files if f"attachment://{file.filename}" in referenced
     ]
-    return Reply([*kept, notice], files, reply.view)
+    return Reply([*kept, notice], files)
 
 
 @asynccontextmanager

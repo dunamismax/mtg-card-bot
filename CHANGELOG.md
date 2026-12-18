@@ -7,11 +7,7 @@ Notable changes to MTG Card Bot. Versions follow the `version` in
 
 ### Added
 
-- Buttons under single-card replies: Prices, Rulings, Legality, Oracle Text
-  and Art answer privately; Prev and Next page through the other matches of an
-  ambiguous name or search without new Scryfall requests; the requester can
-  delete the reply. Buttons go away after five minutes.
-- `!search` and `/search` list the matches of a Scryfall search ten at a time,
+- `!search` and `/search` list the first ten matches of a Scryfall search,
   with a link to every match on Scryfall.
 - `!text` and `/text` show a card's Oracle text; `/image` matches `!image`.
 - `/card`, `/price`, `/image` and `/art` take a collector number; set options

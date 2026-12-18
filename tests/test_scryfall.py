@@ -784,7 +784,7 @@ def test_disabled_cache_stores_nothing() -> None:
     assert cache.get("a") is None
 
 
-async def test_pick_from_search_puts_the_random_pick_first(
+async def test_pick_from_search_picks_randomly_without_an_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -804,7 +804,7 @@ async def test_pick_from_search_puts_the_random_pick_first(
         await client.close()
 
     assert card.name == "B"
-    assert [c.name for c in result.data] == ["B", "A", "C"]
+    assert [c.name for c in result.data] == ["A", "B", "C"]
 
 
 async def test_sets_are_listed_and_cached() -> None:

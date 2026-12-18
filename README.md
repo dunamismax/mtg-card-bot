@@ -13,10 +13,7 @@ Discord bot for fast Magic: The Gathering card lookups with live pricing, legali
 - Prices (with the cheapest paper printing and store links), format legality
   including bans and restrictions, official rulings, art crops, Oracle text,
   and specific printings by set code or collector number
-- Buttons under a single-card reply show prices, rulings, legality, Oracle text
-  and art privately; ◀ ▶ page through the other matches of an ambiguous name or
-  search, and the requester can delete the reply
-- `!search` lists every match of a Scryfall search with a link to the full
+- `!search` lists the first matches of a Scryfall search with a link to the full
   results, and Scryfall's warnings about ignored search terms are shown
 - Double-faced cards show both faces; multi-card lookups return one composite
   image of up to 10 cards
@@ -119,17 +116,10 @@ Global command changes can take a while to reach every server; set
 | | `!art name` | The illustration without the frame (and a link to the back face's) |
 | | `!text name` | Mana cost, type line, Oracle text and stats as text |
 
-A reply about one card has buttons: **Prices**, **Rulings**, **Legality**,
-**Oracle Text** and **Art** answer only the person who pressed them. When a name
-or search matched several cards, **◀ Prev** and **▶ Next** page through them,
-and **Delete** removes the reply; only the person who asked can page or delete.
-The buttons go away after five minutes. Paging reuses what was already fetched,
-so it costs no Scryfall requests.
-
 ### Searching
 
-- `!search t:goblin c:r mv<=2` or `/search` lists the matches, ten at a time,
-  with mana cost, type and price; the title links to every match on Scryfall
+- `!search t:goblin c:r mv<=2` or `/search` lists the first ten matches with
+  mana cost, type and price; the title links to every match on Scryfall
 - `order:` and `dir:` work as in lookups: `!search t:dragon order:usd dir:desc`
 
 ### Printings and search syntax
@@ -172,7 +162,6 @@ src/mtg_card_bot/
   lookup.py     - card resolution with typo and ambiguity fallbacks
   query.py      - parsing of brackets, modifiers, and Scryfall syntax
   scryfall.py   - rate-limited, caching Scryfall client and card models
-  views.py      - buttons for card details, paging, and deleting replies
 tests/
   conftest.py   - puts src on the path; shared Scryfall card builders
   test_*.py     - focused tests per module, all offline
